@@ -88,10 +88,26 @@ jobs:
                           mh=sig.minhash
                           records.append((sig.name,sig.filename,mh.ksize,mh.moltype,mh.scaled,mh.num,dict(mh.hashes)))
                           assert mh.track_abundance and all(2<=v<=5 for v in mh.hashes.values())
-                      assert len(records)==3 and any(rec[-1] for rec in records)
+                      manifest=[]
+                      expected_count=3
+                      if suffix=='.zip':
+                          import csv, zipfile
+                          with zipfile.ZipFile(destination) as z:
+                              text=z.read('SOURMASH-MANIFEST.csv').decode().splitlines()
+                              manifest=list(csv.DictReader(text[1:]))
+                              locations={row['internal_location'] for row in manifest}
+                              print('CONTROL ZIP',revision.stem,'manifest',len(manifest),'distinct locations',len(locations),'records',len(records))
+                              assert len(manifest)==3 and manifest[0]==manifest[2]
+                              assert [row['name'] for row in manifest]==[one.name,two.name,one.name]
+                              assert locations <= set(z.namelist())
+                              expected_count=len(locations)
+                              assert expected_count==2
+                      assert len(records)==expected_count and any(rec[-1] for rec in records)
+                      if suffix in ('.sig','.sig.gz'):
+                          assert records[0]==records[2]
                       if suffix=='/':
                           records.sort(key=lambda r:(r[0],r[1]))
-                      outputs.append((records,response))
+                      outputs.append((records,response,manifest))
                   assert outputs[0]==outputs[1],suffix
                   print('CONTROL full selection and repeated inputs',suffix,'matched including abundances')
               rng=random.Random(3187)
