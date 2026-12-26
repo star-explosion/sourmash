@@ -52,7 +52,7 @@ jobs:
               shutil.copyfile(code,entry)
               assert entry.read_bytes()==code.read_bytes()
               result=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'rss'),sys.executable,'-m','sourmash','sig','filter',str(src),'-m','2','-M','4','-o',str(dst)],capture_output=True)
-              peak,secs=map(float,(base/'rss').read_text().split())
+              peak,secs=map(float,(base/'rss').read_text().splitlines()[-1].split())
               return result,peak/1024,secs
           def keys(i):
               rng=random.Random(3187+i)
