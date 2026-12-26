@@ -1,0 +1,141 @@
+name: Check streaming sig filter
+on:
+  push:
+    branches: ['verify/filter-b835e0e']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          test "$(git rev-parse HEAD^)" = b835e0e05352b32ac2fc07d819fb7b3a05d63ce8
+          git diff --check HEAD^ HEAD
+          git show HEAD^:src/sourmash/sig/__main__.py > "$RUNNER_TEMP/old.py"
+          cp src/sourmash/sig/__main__.py "$RUNNER_TEMP/new.py"
+      - name: Build package with tests
+        run: |
+          rustc --version
+          python -m pip install '.[test,storage]'
+          python -m pip install ruff
+          ruff check src/sourmash/sig/__main__.py
+          ruff format --check src/sourmash/sig/__main__.py
+      - name: Verify that the regression test fails on the old implementation only
+        run: |
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$entry" "$RUNNER_TEMP/new.py"
+          test=tests/test_cmd_signature.py::test_sig_filter_streams_input
+          cp "$RUNNER_TEMP/old.py" "$entry"
+          trap 'cp "$RUNNER_TEMP/new.py" "$entry"' EXIT
+          code=0
+          python -m pytest -q "$test" > "$RUNNER_TEMP/negative.log" 2>&1 || code=$?
+          tail -35 "$RUNNER_TEMP/negative.log"
+          test "$code" = 1
+          grep -F 'assert len(os.listdir(outdir)) == 1' "$RUNNER_TEMP/negative.log"
+          grep -F 'assert 0 == 1' "$RUNNER_TEMP/negative.log"
+          cp "$RUNNER_TEMP/new.py" "$entry"
+          python -m pytest -q tests/test_cmd_signature.py -k test_sig_filter
+      - name: Check outputs and measure CLI peak RSS
+        run: |
+          python -u - <<'PY'
+          import os, sys, json, subprocess, platform, statistics, shutil, random
+          from pathlib import Path
+          from importlib.metadata import version
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation
+          from sourmash.signature import load_one_signature_from_json
+          entry=Path(mod.__file__)
+          base=Path(os.environ['RUNNER_TEMP'])
+          old,new=[base / (v+'.py') for v in ('old','new')]
+          assert new.read_bytes()==entry.read_bytes()
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          def call(file,args):
+              shutil.copyfile(file,entry)
+              result=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'usage'),sys.executable,'-m','sourmash','sig','filter',*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+              assert result.returncode==0, result.stderr[-640:]
+              peak,wall=map(float,(base/'usage').read_text().split())
+              return (result.stdout,result.stderr.splitlines()[-2:]),(peak/1024,wall)
+          try:
+              folder=Path('tests/test-data/track_abund')
+              s1,s2=[str(folder / f'{k}.fa.sig') for k in (47,63)]
+              one,two=map(load_one_signature_from_json,[s1,s2])
+              for extra in [[],['-m','2','-M','5'],['--name',one.name],['--md5',two.md5sum()[2:11]],['--md5',one.md5sum()[:9],'--name',two.name],['--name','no matches'],['--md5',one.md5sum()[:9],'--name',one.name]]:
+                  args=[s1,s2,s1,*extra]
+                  before=call(old,args)[0]
+                  assert before==call(new,args)[0],extra
+                  print('CONTROL',extra,len(json.loads(before[0])),'matched, identical bytes and final messages')
+              import sourmash.sourmash_args as smargs
+              for suffix in ['.sig','.sig.gz','.zip','/']:
+                  outputs=[]
+                  for revision in (old,new):
+                      destination = str(base/('all-'+revision.stem))+suffix
+                      response,_=call(revision,[s1,s2,s1,'-m','2','-M','5','-o',destination])
+                      records=[]
+                      for sig in smargs.load_file_as_signatures(destination):
+                          mh=sig.minhash
+                          records.append((sig.name,sig.filename,mh.ksize,mh.moltype,mh.scaled,mh.num,dict(mh.hashes)))
+                          assert mh.track_abundance and all(2<=v<=5 for v in mh.hashes.values())
+                      manifest=[]
+                      expected_count=3
+                      if suffix=='.zip':
+                          import csv, zipfile
+                          with zipfile.ZipFile(destination) as z:
+                              text=z.read('SOURMASH-MANIFEST.csv').decode().splitlines()
+                              manifest=list(csv.DictReader(text[1:]))
+                              locations={row['internal_location'] for row in manifest}
+                              print('CONTROL ZIP',revision.stem,'manifest',len(manifest),'distinct locations',len(locations),'records',len(records))
+                              assert len(manifest)==3 and manifest[0]==manifest[2]
+                              assert [row['name'] for row in manifest]==[one.name,two.name,one.name]
+                              assert locations <= set(z.namelist())
+                              expected_count=len(locations)
+                              assert expected_count==2
+                      assert len(records)==expected_count and any(rec[-1] for rec in records)
+                      if suffix in ('.sig','.sig.gz'):
+                          assert records[0]==records[2]
+                      if suffix=='/':
+                          records.sort(key=lambda r:(r[0],r[1]))
+                      outputs.append((records,response,manifest))
+                  assert outputs[0]==outputs[1],suffix
+                  print('CONTROL full selection and repeated inputs',suffix,'matched including abundances')
+              rng=random.Random(3187)
+              for count in [100,1200]:
+                  loc=str(base/f'input-{count}.zip')
+                  with SaveSignaturesToLocation(loc) as output:
+                      for i in range(count):
+                          mh=sm.MinHash(n=5000,ksize=31,track_abundance=True)
+                          mh.set_abundances({rng.getrandbits(62):k%5+1 for k in range(5000)})
+                          output.add(sm.SourmashSignature(mh,name=('kept' if i%100==0 else 'other')+str(i)))
+                  args=[loc,'--name','kept','-m','2','-M','4']
+                  exp=call(old,args)[0]
+                  print('INPUT',count,'synthetic ZIP, 5000 keys each',os.path.getsize(loc),'bytes',exp[1])
+                  assert len(json.loads(exp[0]))==count//100 and call(new,args)[0]==exp
+                  measures={old:[],new:[]}
+                  for r in range(4):
+                      for file in ([old,new] if r%2==0 else [new,old]):
+                          out,usage=call(file,args)
+                          assert out==exp
+                          measures[file].append(usage)
+                  for f,ms in measures.items():
+                      print('RESULT',count,f.name,'median MiB and seconds',list(map(statistics.median,zip(*ms))),ms)
+          finally:
+              shutil.copyfile(new,entry)
+          PY
+      - name: Run upstream Python tests
+        if: always()
+        run: |
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$entry" "$RUNNER_TEMP/new.py"
+          python -m pytest -q --tb=short tests doc
