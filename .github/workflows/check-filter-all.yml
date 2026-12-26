@@ -1,0 +1,130 @@
+name: Check full selection with JSON and ZIP outputs
+on:
+  push:
+    branches: ['verify/filter-all-c1e9ae3']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          test "$(git rev-parse HEAD^)" = b835e0e05352b32ac2fc07d819fb7b3a05d63ce8
+          git diff --check HEAD^ HEAD
+          git show HEAD^:src/sourmash/sig/__main__.py > "$RUNNER_TEMP/old.py"
+          cp src/sourmash/sig/__main__.py "$RUNNER_TEMP/new.py"
+      - name: Check released wheel against the upstream reader
+        run: |
+          git fetch --depth 1 --no-tags https://github.com/sourmash-bio/sourmash.git refs/tags/v4.10.0
+          git diff --exit-code FETCH_HEAD HEAD^ -- src/ Cargo.toml Cargo.lock
+          python -m pip install 'sourmash==4.10.0' --only-binary=sourmash
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$RUNNER_TEMP/old.py" "$entry"
+      - name: Check output, missing members and CLI peak RSS
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -u - <<'PY'
+          import os,sys,shutil,subprocess,platform,statistics,random,zipfile,csv,gzip,json,filecmp
+          from pathlib import Path
+          from importlib.metadata import version
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation,load_file_as_signatures
+          base=Path(os.environ['RUNNER_TEMP'])
+          entry=Path(mod.__file__)
+          old,new=[base/(v+'.py') for v in ('old','new')]
+          assert old.read_bytes()==entry.read_bytes() and old.read_bytes()!=new.read_bytes()
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          def invoke(code,src,dst):
+              shutil.copyfile(code,entry)
+              assert entry.read_bytes()==code.read_bytes()
+              result=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'rss'),sys.executable,'-m','sourmash','sig','filter',str(src),'-m','2','-M','4','-o',str(dst)],capture_output=True)
+              peak,secs=map(float,(base/'rss').read_text().split())
+              return result,peak/1024,secs
+          def keys(i):
+              rng=random.Random(3187+i)
+              return {rng.getrandbits(62):k%5+1 for k in range(5000)}
+          def create(p,n):
+              with SaveSignaturesToLocation(str(p)) as out:
+                  for i in range(n):
+                      mh=sm.MinHash(n=5000,ksize=31,track_abundance=True)
+                      mh.set_abundances(keys(i))
+                      out.add(sm.SourmashSignature(mh,name=f'item{i}'))
+          def checked(a,b,ext,n):
+              if ext=='.sig':
+                  assert filecmp.cmp(a,b,shallow=False)
+              else:
+                  with zipfile.ZipFile(a) as x,zipfile.ZipFile(b) as y:
+                      assert x.namelist()==y.namelist()
+                      assert len(x.namelist())>=n
+                      for key in x.namelist():
+                          ax,by=x.read(key),y.read(key)
+                          if key.endswith('.gz'):
+                              ax,by=gzip.decompress(ax),gzip.decompress(by)
+                          assert ax==by,key
+          def verify(p,n):
+              seen=set()
+              for ss in load_file_as_signatures(str(p)):
+                  i=int(ss.name[4:])
+                  assert i not in seen
+                  seen.add(i)
+                  assert ss.minhash.track_abundance
+                  assert dict(ss.minhash.hashes)=={k:v for k,v in keys(i).items() if 2<=v<=4}
+              assert seen==set(range(n))
+          try:
+              # Use one missing ZIP entry to see if errors are still reported.
+              tiny=base/'three.zip'
+              create(tiny,3)
+              broken=base/'missing.zip'
+              with zipfile.ZipFile(tiny) as z, zipfile.ZipFile(broken,'w') as out:
+                  records=list(csv.DictReader(z.read('SOURMASH-MANIFEST.csv').decode().splitlines()[1:]))
+                  for name in z.namelist():
+                      if name!=records[-1]['internal_location']:
+                          out.writestr(name,z.read(name))
+              for suffix in ['.sig','/','.zip']:
+                  for code in [old,new]:
+                      path=base/('incomplete-'+code.stem+suffix)
+                      result,_,_=invoke(code,broken,str(path)+('/' if suffix=='/' else ''))
+                      state=(len(list(path.iterdir())) if path.is_dir() else path.stat().st_size if path.exists() else None)
+                      print('CONTROL missing ZIP member',suffix,code.stem,'exit',result.returncode,'files or bytes',state,'last message',result.stderr.splitlines()[-1][:120] if result.stderr else '-')
+              n=800
+              src=base/'input.zip'
+              create(src,n)
+              print('INPUT all match',n,'5000 synthetic keys each',src.stat().st_size,'ZIP bytes')
+              for ext in ['.sig','.zip']:
+                  times={old:[],new:[]}
+                  for rep in range(5):
+                      messages=[]
+                      paths={c:base/f'out-{c.stem}-{rep}{ext}' for c in (old,new)}
+                      for code in ([old,new] if rep%2 else [new,old]):
+                          res,mb,secs=invoke(code,src,paths[code])
+                          assert res.returncode==0,res.stderr[-600:]
+                          assert res.stdout==b''
+                          messages.append(res.stderr.splitlines()[-2:])
+                          if rep:
+                              times[code].append((mb,secs))
+                      assert messages[0]==messages[1]
+                      checked(paths[old],paths[new],ext,n)
+                      if not rep:
+                          print('CONTROL',ext,messages[0])
+                          verify(paths[new],n)
+                      for out in paths.values():
+                          out.unlink()
+                  for key,vals in times.items():
+                      print('RESULT',ext,key.stem,'peak MiB,seconds',list(map(statistics.median,zip(*vals))),vals)
+          finally:
+              shutil.copyfile(new,entry)
+          PY
