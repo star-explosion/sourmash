@@ -1,0 +1,130 @@
+name: Compare sig filter messages, duplicate records and JSON memory
+on:
+  push:
+    branches: ['verify/filter-json-e644aa9']
+permissions:
+  contents: read
+env:
+  WORKSPACE_DATA: ${{ github.workspace }}/comparison
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e644aa9ac5e648e4547ab3e65c90247fbee07611
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = e644aa9ac5e648e4547ab3e65c90247fbee07611
+          test "$(git rev-parse HEAD^)" = 1d76b70249e11940f08768259b301e38f2fe1480
+          git diff --check HEAD^ HEAD
+          mkdir -p "$WORKSPACE_DATA"
+          git show HEAD^:src/sourmash/sig/__main__.py > "$WORKSPACE_DATA/old.py"
+          cp src/sourmash/sig/__main__.py "$WORKSPACE_DATA/new.py"
+      - name: Check released wheel against the upstream reader
+        run: |
+          git fetch --depth 1 --no-tags https://github.com/sourmash-bio/sourmash.git refs/tags/v4.10.0
+          git diff --exit-code FETCH_HEAD HEAD^ -- src/ Cargo.toml Cargo.lock
+          python -m pip install 'sourmash==4.10.0' --only-binary=sourmash
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$WORKSPACE_DATA/old.py" "$entry"
+          git fetch --no-tags --depth=1 origin f958b377c0fca02de60bf5dc138c4081f76404ce
+          git show FETCH_HEAD:src/sourmash/sig/__main__.py > "$WORKSPACE_DATA/prior.py"
+      - name: Compare CLI output, all notifications and rejected signatures
+        run: |
+          python -u - <<'PY'
+          import csv,filecmp,gzip,json,os,platform,shutil,statistics,subprocess,sys,zipfile
+          from importlib.metadata import version
+          from importlib.util import cache_from_source
+          from pathlib import Path
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation,load_file_as_signatures
+          from sourmash.signature import load_one_signature_from_json
+          base=Path(os.environ['WORKSPACE_DATA'])
+          entry=Path(mod.__file__)
+          old,prior,new=[base/(x+'.py')for x in ['old','prior','new']]
+          assert entry.read_bytes()==old.read_bytes()
+          Path(cache_from_source(str(entry))).unlink(missing_ok=True)
+          td=Path('tests/test-data/track_abund')
+          a,b=[load_one_signature_from_json(str(td/(k+'.fa.sig'))) for k in ('47','63')]
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          def invoke(code,files,opts):
+              shutil.copyfile(code,entry)
+              p=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'usage'),sys.executable,'-B','-m','sourmash','sig','filter',*map(str,files),*opts],capture_output=True)
+              rss,secs=map(float,(base/'usage').read_text().splitlines()[-1].split())
+              return p,(rss/1024,secs)
+          z=base/'mixed.zip'
+          with SaveSignaturesToLocation(str(z)) as out:
+              for i in range(12):
+                  mh=(b if i==11 else a).minhash
+                  if i in (0,5,10):mh=mh.flatten()
+                  out.add(sm.SourmashSignature(mh,name='r'+str(i)))
+          items=list(load_file_as_signatures(str(z)))
+          print('INPUT mixed',len(items),[(ss.name,ss.minhash.track_abundance) for ss in items])
+          assert len(items)==12 and sum(not s.minhash.track_abundance for s in items)==3
+          broken=base/'missing.zip'
+          with zipfile.ZipFile(z) as archive, zipfile.ZipFile(broken,'w') as dest:
+              rows=list(csv.DictReader(archive.read('SOURMASH-MANIFEST.csv').decode().splitlines()[1:]))
+              for n in archive.namelist():
+                  if n!=rows[-1]['internal_location']:dest.writestr(n,archive.read(n))
+          orig=td/'track_abund.zip'
+          for f,opts in [(orig,[]),(z,[]),(z,['-q']),(z,['--name','r1']),(z,['--name','absent']),(z,['--md5',a.md5sum()[:9],'--name','r1']),(z,['--md5',b.md5sum()[:9],'--name','r2']),(z,['-m','2','-M','4'])]:
+              x=invoke(old,[f],opts)[0]
+              y=invoke(new,[f],opts)[0]
+              assert x.returncode==y.returncode==0,(x.stderr[-300:],y.stderr[-300:])
+              assert x.stdout==y.stdout and x.stderr==y.stderr
+              results=json.loads(x.stdout)
+              if f==z:
+                  def matches(ss):
+                      return ss.minhash.track_abundance and ('--name' not in opts or opts[opts.index('--name')+1] in str(ss)) and ('--md5' not in opts or opts[opts.index('--md5')+1] in ss.md5sum())
+                  want=[s for s in items if matches(s)]
+                  assert [v['name']for v in results]==[s.name for s in want]
+                  if not opts:
+                      prev=invoke(prior,[f],opts)[0]
+                      assert prev.returncode==0 and prev.stdout==x.stdout and prev.stderr!=x.stderr
+                      assert x.stderr.count(b'ignoring signature')==3
+                      print('CONTROL progress and 3 warnings restored',x.stderr.index(b'Loaded 12')<x.stderr.index(b'ignoring signature'))
+              print('CHECK',f.name,opts,len(results),'stdout and stderr exact')
+          for code in (old,prior,new):
+              dest=base/('dir-'+code.stem)
+              p=invoke(code,[broken],['-o',str(dest)+'/'])[0]
+              assert p.returncode==1 and b'FileNotFoundError:' in p.stderr and not list(dest.iterdir()),p.stderr[-540:]
+              ignored=p.stderr.count(b'ignoring signature')
+              print('CONTROL truncated input',code.stem,'warnings',ignored)
+              assert ignored==(3 if code==prior else 0)
+          src=base/'repeated.sig'
+          with SaveSignaturesToLocation(str(src)) as out:
+              for i in range(400):
+                  s=(a,b)[i%2]
+                  out.add(sm.SourmashSignature(s.minhash,name=('keep-' if i%200<2 else 'other-')+str(i)))
+          assert sum(1 for _ in load_file_as_signatures(str(src)))==400
+          print('INPUT repeated JSON fixture 400',src.stat().st_size)
+          for mode,args in [('subset',['-m','2','-M','4','--name','keep-']),('bounds',['-m','2','-M','4']),('all',[])]:
+              samples={old:[],new:[]}
+              paths={v:base/(v.stem+'.sig') for v in samples}
+              for r in range(5):
+                  logs=[]
+                  for v in ([old,new] if r%2==0 else [new,old]):
+                      paths[v].unlink(missing_ok=True)
+                      p,pair=invoke(v,[src],[*args,'-o',str(paths[v])])
+                      assert p.returncode==0,p.stderr[-350:]
+                      logs.append((p.stdout,p.stderr.replace(str(paths[v]).encode(),b'OUT')))
+                      if r:samples[v].append(pair)
+                  assert logs[0]==logs[1] and filecmp.cmp(paths[old],paths[new],shallow=False)
+                  if not r:
+                      expect=[i for i in range(400) if mode!='subset' or i%200<2]
+                      for i,s in zip(expect,load_file_as_signatures(str(paths[new])),strict=True):
+                          raw=(a,b)[i%2].minhash.hashes
+                          want={k:v for k,v in raw.items() if mode=='all' or 2<=v<=4}
+                          assert dict(s.minhash.hashes)==want and str(s).endswith('-'+str(i))
+              print('RESULT',mode,'old and new MiB and s',[[round(statistics.median(seq),4) for seq in zip(*samples[v])] for v in (old,new)])
+          PY
