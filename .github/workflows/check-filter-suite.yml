@@ -1,0 +1,145 @@
+name: Check sig filter with deferred notifications, tests and peak RSS
+on:
+  push:
+    branches: ['verify/filter-retest-e644aa9']
+permissions:
+  contents: read
+env:
+  WORKSPACE_DATA: ${{ github.workspace }}/comparison
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e644aa9ac5e648e4547ab3e65c90247fbee07611
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = e644aa9ac5e648e4547ab3e65c90247fbee07611
+          test "$(git rev-parse HEAD^)" = 1d76b70249e11940f08768259b301e38f2fe1480
+          git diff --check HEAD^ HEAD
+          mkdir -p "$WORKSPACE_DATA"
+          git show HEAD^:src/sourmash/sig/__main__.py > "$WORKSPACE_DATA/old.py"
+          cp src/sourmash/sig/__main__.py "$WORKSPACE_DATA/new.py"
+      - name: Build package with tests
+        run: |
+          rustc --version
+          python -m pip install '.[test,storage]'
+          python -m pip install ruff
+          ruff check src/sourmash/sig/__main__.py
+          ruff format --check tests/test_cmd_signature.py
+          ruff format --check src/sourmash/sig/__main__.py
+      - name: Verify that the regression test fails on the old implementation only
+        run: |
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$entry" "$WORKSPACE_DATA/new.py"
+          test=tests/test_cmd_signature.py::test_sig_filter_processes_before_writing
+          cp "$WORKSPACE_DATA/old.py" "$entry"
+          trap 'cp "$WORKSPACE_DATA/new.py" "$entry"' EXIT
+          code=0
+          python -m pytest -q "$test" > "$WORKSPACE_DATA/negative.log" 2>&1 || code=$?
+          tail -35 "$WORKSPACE_DATA/negative.log"
+          test "$code" = 1
+          grep -F 'assert convert.called' "$WORKSPACE_DATA/negative.log"
+          grep -F 'AssertionError' "$WORKSPACE_DATA/negative.log"
+          cp "$WORKSPACE_DATA/new.py" "$entry"
+          python -m pytest -q tests/test_cmd_signature.py -k test_sig_filter
+      - name: Compare matched workloads on the same source build
+        run: |
+          python -u - <<'PY'
+          import os, sys, random, filecmp, zipfile, gzip, statistics, shutil, subprocess, platform
+          from pathlib import Path
+          from importlib.metadata import version
+          from importlib.util import cache_from_source
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation, load_file_as_signatures
+          from sourmash.signature import load_one_signature_from_json
+          entry=Path(mod.__file__)
+          work=Path(os.environ["WORKSPACE_DATA"])
+          old,new=[work/(v+'.py') for v in ('old','new')]
+          assert entry.read_bytes()==new.read_bytes()
+          Path(cache_from_source(str(entry))).unlink(missing_ok=True)
+          os.environ['PYTHONDONTWRITEBYTECODE']='1'
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          folder=Path('tests/test-data/track_abund')
+          vals=[tuple(load_one_signature_from_json(str(folder/f'{k}.fa.sig')).minhash.hashes.values()) for k in (47,63)]
+          print('INPUT',[(len(v),sum(2<=c<=4 for c in v)) for v in vals])
+          n=600
+          def keys(i):
+              rng=random.Random(3187+i)
+              return {rng.getrandbits(62):int(v) for v in vals[i%2]}
+          def name(i):
+              return ('keep-' if i%200<2 else 'other-')+str(i)
+          data=work/'data.zip'
+          with SaveSignaturesToLocation(str(data)) as out:
+              for i in range(n):
+                  hashes=keys(i)
+                  assert len(hashes)==len(vals[i%2])
+                  mh=sm.MinHash(n=len(hashes),ksize=31,track_abundance=True)
+                  mh.set_abundances(hashes)
+                  out.add(sm.SourmashSignature(mh,name=name(i)))
+          print('INPUT',n,data.stat().st_size)
+          def verify(p,mode):
+              seen=set()
+              for ss in load_file_as_signatures(str(p)):
+                  i=int(ss.name.split('-')[-1])
+                  assert ss.name==name(i) and i not in seen
+                  seen.add(i)
+                  expected=keys(i)
+                  if mode!='default':
+                      expected={k:v for k,v in expected.items() if 2<=v<=4}
+                  assert ss.minhash.track_abundance and dict(ss.minhash.hashes)==expected
+              assert seen=={i for i in range(n) if mode!='selective' or i%200<2}
+              print('CHECK',mode,p.suffix,len(seen))
+          def compare(a,b):
+              if a.suffix=='.sig':
+                  assert filecmp.cmp(a,b,shallow=False)
+              else:
+                  with zipfile.ZipFile(a) as x,zipfile.ZipFile(b) as y:
+                      assert x.namelist()==y.namelist()
+                      for key in x.namelist():
+                          ax,by=x.read(key),y.read(key)
+                          if key.endswith('.gz'):
+                              ax,by=gzip.decompress(ax),gzip.decompress(by)
+                          assert ax==by,key
+          limits=['-m','2','-M','4']
+          try:
+              for mode,args in [('selective',limits+['--name','keep-']),('all',limits),('default',[])]:
+                  for ext in ['.zip','.sig']:
+                      results={old:[],new:[]}
+                      paths={v:work/(v.stem+ext) for v in results}
+                      for r in range(5):
+                          std={}
+                          for v in ([old,new] if r%2==0 else [new,old]):
+                              shutil.copyfile(v,entry)
+                              out=paths[v]
+                              out.unlink(missing_ok=True)
+                              cmd=['/usr/bin/time','-f','%M %e','-o',str(work/'usage'),sys.executable,'-m','sourmash','sig','filter',str(data),*args,'-o',str(out)]
+                              proc=subprocess.run(cmd,capture_output=True)
+                              assert proc.returncode==0,proc.stderr[-640:]
+                              std[v]=proc.stdout,proc.stderr.replace(str(out).encode(),b'OUT').splitlines()[-2:]
+                              rss,wall=map(float,(work/'usage').read_text().split())
+                              print('SAMPLE',mode,ext,r,v.stem,rss/1024,wall)
+                              if r:results[v].append((rss/1024,wall))
+                          assert std[old]==std[new],std
+                          compare(paths[old],paths[new])
+                          if not r:verify(paths[new],mode)
+                      print('RESULT',mode,ext,[[round(statistics.median(x),4) for x in zip(*results[v])] for v in [old,new]])
+          finally:
+              shutil.copyfile(new,entry)
+          PY
+      - name: Run upstream Python tests
+        if: always()
+        run: |
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$entry" "$WORKSPACE_DATA/new.py"
+          python -m pytest -q --tb=short tests doc
+
