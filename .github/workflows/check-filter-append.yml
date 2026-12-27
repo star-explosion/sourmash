@@ -88,7 +88,7 @@ jobs:
                   i=int(ss.name[4:])
                   raw=keys(i)
                   filtered={k:v for k,v in raw.items() if 2<=v<=4}
-                  if ss.minhash.hashes==raw:
+                  if dict(ss.minhash.hashes)==raw:
                       seen.append((i,'raw'))
                   else:
                       assert dict(ss.minhash.hashes)==filtered
