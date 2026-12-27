@@ -1,0 +1,143 @@
+name: Measure filter with default and documented CLI options
+on:
+  push:
+    branches: ['verify/filter-defaults-1fbf020']
+permissions:
+  contents: read
+env:
+  WORKSPACE_DATA: ${{ github.workspace }}/comparison
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [zip-zip-1, zip-zip-2, zip-sig-1, sig-zip-2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1fbf0209c82df7d80e7df55303a81e2a6aa23549
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 1fbf0209c82df7d80e7df55303a81e2a6aa23549
+          test "$(git rev-parse HEAD^)" = b835e0e05352b32ac2fc07d819fb7b3a05d63ce8
+          git diff --check HEAD^ HEAD
+          mkdir -p "$WORKSPACE_DATA"
+          git show HEAD^:src/sourmash/sig/__main__.py > "$WORKSPACE_DATA/old.py"
+          cp src/sourmash/sig/__main__.py "$WORKSPACE_DATA/new.py"
+      - name: Check released wheel against the upstream reader
+        run: |
+          git fetch --depth 1 --no-tags https://github.com/sourmash-bio/sourmash.git refs/tags/v4.10.0
+          git diff --exit-code FETCH_HEAD HEAD^ -- src/ Cargo.toml Cargo.lock
+          python -m pip install 'sourmash==4.10.0' --only-binary=sourmash
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$WORKSPACE_DATA/old.py" "$entry"
+      - name: Compare inputs and outputs with all records selected
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          CASE: ${{ matrix.case }}
+        run: |
+          python -u - <<'PY'
+          import os,sys,shutil,subprocess,platform,statistics,random,zipfile,gzip,filecmp,json
+          from pathlib import Path
+          from importlib.metadata import version
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation,load_file_as_signatures
+          base=Path(os.environ['WORKSPACE_DATA'])
+          entry=Path(mod.__file__)
+          old,new=[base/(v+'.py') for v in ('old','new')]
+          assert old.read_bytes()==entry.read_bytes() and old.read_bytes()!=new.read_bytes()
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          def invoke(code,sources,dst,args):
+              shutil.copyfile(code,entry)
+              assert entry.read_bytes()==code.read_bytes()
+              result=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'rss'),sys.executable,'-B','-m','sourmash','sig','filter',*map(str,sources),*args,'-o',str(dst)],capture_output=True)
+              peak,secs=map(float,(base/'rss').read_text().splitlines()[-1].split())
+              return result,peak/1024,secs
+          def keys(i):
+              rng=random.Random(3187+i)
+              return {rng.getrandbits(62):k%5+1 for k in range(5000)}
+          def create(p,indices):
+              with SaveSignaturesToLocation(str(p)) as out:
+                  for i in indices:
+                      mh=sm.MinHash(n=5000,ksize=31,track_abundance=True)
+                      mh.set_abundances(keys(i))
+                      out.add(sm.SourmashSignature(mh,name=f'item{i}'))
+          def decoded(data):
+              return gzip.decompress(data) if data.startswith(b'\x1f\x8b') else data
+          def compare(a,b):
+              if a.suffix=='.sig':
+                  assert filecmp.cmp(a,b,shallow=False)
+              else:
+                  with zipfile.ZipFile(a) as x, zipfile.ZipFile(b) as y:
+                      assert x.namelist()==y.namelist()
+                      for key in x.namelist():assert decoded(x.read(key))==decoded(y.read(key)),key
+          def verify(p,n,limit):
+              seen=set()
+              for ss in load_file_as_signatures(str(p)):
+                  i=int(ss.name[4:])
+                  assert i not in seen
+                  seen.add(i)
+                  assert ss.minhash.track_abundance
+                  assert dict(ss.minhash.hashes)=={k:v for k,v in keys(i).items() if v>=limit}
+              assert seen==set(range(n))
+          srcformat,ext,minimum=os.environ['CASE'].split('-')
+          limit=int(minimum)
+          args=[] if limit==1 else ['-m',minimum]
+          n=400
+          src=base/('input.'+srcformat)
+          create(src,range(n))
+          print('INPUT',srcformat,src.stat().st_size,'bytes',n,'synthetic signatures x 5000 keys',args,'output',ext)
+          times={old:[],new:[]}
+          for rep in range(5):
+              messages=[]
+              paths={code:base/f'out-{code.stem}-{rep}.{ext}' for code in (old,new)}
+              for code in ([old,new] if rep%2 else [new,old]):
+                  res,mb,secs=invoke(code,[src],paths[code],args)
+                  assert res.returncode==0,res.stderr[-600:]
+                  assert res.stdout==b''
+                  messages.append(res.stderr.splitlines()[-2:])
+                  if rep:times[code].append((mb,secs))
+              assert messages[0]==messages[1]
+              compare(paths[old],paths[new])
+              if not rep:
+                  print('CONTROL',ext,messages[0])
+                  verify(paths[new],n,limit)
+              for out in paths.values():out.unlink()
+          for key,vals in times.items():
+              print('RESULT',os.environ['CASE'],key.stem,'peak MiB,seconds median',list(map(statistics.median,zip(*vals))),'samples',vals)
+          print('CONTROL matching final counts, complete decoded content in all batches and independent abundance check')
+          if os.environ['CASE']=='zip-sig-1':
+              first,second,broken=[base/(name+'.zip') for name in ('good','second','broken')]
+              create(first,[0,1])
+              create(second,[2,3,4])
+              with zipfile.ZipFile(second) as z, zipfile.ZipFile(broken,'w') as out:
+                  omitted=[k for k in z.namelist() if k.endswith('.gz')][-1]
+                  for key in z.namelist():
+                      if key!=omitted:out.writestr(key,z.read(key))
+              for suffix in ('.sig','/','.zip'):
+                  outcomes=[]
+                  for code in (old,new):
+                      target=base/('mixed-'+code.stem+(suffix if suffix!='/' else '-dir'))
+                      dst=str(target)+('/' if suffix=='/' else '')
+                      res,_,_=invoke(code,[first,broken],dst,['-m','2'])
+                      assert res.returncode==1 and b'FileNotFoundError:' in res.stderr,(res.returncode,res.stderr[-300:])
+                      if not target.exists():state=None
+                      elif target.is_dir():state={p.name:decoded(p.read_bytes()) for p in target.iterdir()}
+                      elif zipfile.is_zipfile(target):
+                          with zipfile.ZipFile(target) as z:state={k:decoded(z.read(k)) for k in z.namelist()}
+                      else:state={'raw':target.read_bytes()}
+                      outcomes.append(state)
+                      print('CONTROL mixed failure',code.stem,suffix,'exit 1',None if state is None else [(k,len(v)) for k,v in state.items()])
+                      if suffix=='/':verify(dst,2,2)
+                  assert outcomes[0]==outcomes[1],suffix
+              print('CONTROL existing behavior retained with first file valid and second file incomplete')
+          PY
