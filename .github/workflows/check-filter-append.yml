@@ -1,0 +1,144 @@
+name: Compare existing sig filter destinations and interrupted reads
+on:
+  push:
+    branches: ['verify/filter-append-c1e9ae3']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c1e9ae3f07143ac85b111b80d8b35b20d23c136b
+          test "$(git rev-parse HEAD^)" = b835e0e05352b32ac2fc07d819fb7b3a05d63ce8
+          git diff --check HEAD^ HEAD
+          git show HEAD^:src/sourmash/sig/__main__.py > "$GITHUB_WORKSPACE/old.py"
+          cp src/sourmash/sig/__main__.py "$GITHUB_WORKSPACE/new.py"
+      - name: Check released wheel against the upstream reader
+        run: |
+          git fetch --depth 1 --no-tags https://github.com/sourmash-bio/sourmash.git refs/tags/v4.10.0
+          git diff --exit-code FETCH_HEAD HEAD^ -- src/ Cargo.toml Cargo.lock
+          python -m pip install 'sourmash==4.10.0' --only-binary=sourmash
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$GITHUB_WORKSPACE/old.py" "$entry"
+      - name: Check appending, shared input and output paths, and missing members
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -u - <<'PY'
+          import os,sys,shutil,subprocess,platform,statistics,random,zipfile,csv,gzip,json,filecmp
+          from pathlib import Path
+          from importlib.metadata import version
+          import sourmash as sm
+          import sourmash.sig.__main__ as mod
+          from sourmash.sourmash_args import SaveSignaturesToLocation,load_file_as_signatures
+          base=Path(os.environ['GITHUB_WORKSPACE'])
+          entry=Path(mod.__file__)
+          old,new=[base/(v+'.py') for v in ('old','new')]
+          assert old.read_bytes()==entry.read_bytes() and old.read_bytes()!=new.read_bytes()
+          print('ENV',platform.python_version(),version('sourmash'),entry)
+          def invoke(code,src,dst):
+              shutil.copyfile(code,entry)
+              assert entry.read_bytes()==code.read_bytes()
+              result=subprocess.run(['/usr/bin/time','-f','%M %e','-o',str(base/'rss'),sys.executable,'-m','sourmash','sig','filter',str(src),'-m','2','-M','4','-o',str(dst)],capture_output=True)
+              peak,secs=map(float,(base/'rss').read_text().splitlines()[-1].split())
+              return result,peak/1024,secs
+          def keys(i):
+              rng=random.Random(3187+i)
+              return {rng.getrandbits(62):k%5+1 for k in range(20)}
+          from collections import Counter
+          from itertools import product
+
+          def record(i):
+              mh=sm.MinHash(n=5000,ksize=31,track_abundance=True)
+              mh.set_abundances(keys(i))
+              return sm.SourmashSignature(mh,name=f'item{i}')
+
+          def dump(path,ids):
+              with SaveSignaturesToLocation(path) as out:
+                  for i in ids:
+                      out.add(record(i))
+
+          def inspect_output(name):
+              root=Path(name)
+              if not root.exists(): return {}
+              if root.is_dir():
+                  return {x.name:gzip.decompress(x.read_bytes()) for x in root.glob('*.sig.gz')}
+              if name.endswith('.zip'):
+                  with zipfile.ZipFile(root) as f:
+                      assert f.testzip() is None
+                      assert len(f.namelist())==len(set(f.namelist()))
+                      return {k:gzip.decompress(f.read(k)) if k.endswith('.gz') else f.read(k) for k in f.namelist()}
+              return {'json':root.read_bytes()}
+
+          def validate(name,expect):
+              seen=[]
+              for ss in load_file_as_signatures(name):
+                  i=int(ss.name[4:])
+                  raw=keys(i)
+                  filtered={k:v for k,v in raw.items() if 2<=v<=4}
+                  if ss.minhash.hashes==raw:
+                      seen.append((i,'raw'))
+                  else:
+                      assert dict(ss.minhash.hashes)==filtered
+                      seen.append((i,'filtered'))
+              assert Counter(seen)==Counter(expect),(name,seen,expect)
+
+          source=base/'input.zip'
+          dump(str(source),[0,1,2])
+          with zipfile.ZipFile(source) as z:
+              manifest='SOURMASH-MANIFEST.csv'
+              entries=list(csv.DictReader(z.read(manifest).decode().splitlines()[1:]))
+              for i,item in enumerate(entries):
+                  with zipfile.ZipFile(base/f'missing-{i}.zip','w') as dest:
+                      for key in z.namelist():
+                          if key!=item['internal_location']:
+                              dest.writestr(key,z.read(key))
+
+          for suffix in ['.sig','/','.zip']:
+              for mode in ('append','same'):
+                  outcomes=[]
+                  for code in (old,new):
+                      target=str(base/f'{mode}-{code.stem}')+suffix
+                      original=[8] if mode=='append' else [0,1,2]
+                      dump(target,original)
+                      src=str(source) if mode=='append' else target
+                      res,_,_=invoke(code,src,target)
+                      assert res.returncode==0, (suffix,mode,code,res.stderr[-350:])
+                      results=[(i,'filtered') for i in range(3)]
+                      if suffix!='.sig':
+                          results+=[(i,'raw')for i in original]
+                      validate(target,results)
+                      outcomes.append(inspect_output(target))
+                  assert outcomes[0]==outcomes[1],(suffix,mode)
+                  print('RESULT success',suffix,mode,'identical decoded entries and abundance maps')
+
+              for i in range(3):
+                  stats=[]
+                  for code in (old,new):
+                      target=str(base/f'failed-{i}-{code.stem}')+suffix
+                      dump(target,[8])
+                      before=inspect_output(target)
+                      res,_,_=invoke(code,base/f'missing-{i}.zip',target)
+                      assert res.returncode==1,(res.stderr,code)
+                      after=inspect_output(target)
+                      assert all(after.get(k)==v for k,v in before.items())
+                      count=len(set(after)-set(before))
+                      if suffix=='/':
+                          validate(target,[(8,'raw')]+[(j,'filtered')for j in range(count)])
+                      else:
+                          validate(target,[(8,'raw')])
+                      stats.append((code.stem,count,res.stderr.splitlines()[-1][-100:]))
+                  print('CONTROL missing',i,suffix,'unchanged original entries, extra entries and error',stats)
+          PY
