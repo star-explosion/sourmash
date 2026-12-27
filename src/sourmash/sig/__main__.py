@@ -882,38 +882,37 @@ def filter(args):
     save_sigs.open()
 
     for filename in args.signatures:
-        siglist = sourmash_args.load_file_as_signatures(
+        filtered = []
+        for ss in sourmash_args.load_file_as_signatures(
             filename, ksize=args.ksize, select_moltype=moltype, progress=progress
-        )
-        siglist = list(siglist)
+        ):
+            if args.md5 is not None and args.md5 not in ss.md5sum():
+                continue
+            if args.name is not None and args.name not in str(ss):
+                continue
 
-        # select!
-        if args.md5 is not None:
-            siglist = [ss for ss in siglist if args.md5 in ss.md5sum()]
-        if args.name is not None:
-            siglist = [ss for ss in siglist if args.name in str(ss)]
-
-        for ss in siglist:
             mh = ss.minhash
             if not mh.track_abundance:
                 notify(f"ignoring signature {ss} - track_abundance not set.")
                 continue
 
-            abunds = mh.hashes
-            abunds2 = {}
-            for k, v in abunds.items():
-                if v >= args.min_abundance and (
-                    args.max_abundance is None or v <= args.max_abundance
-                ):
-                    abunds2[k] = v
-
             filtered_mh = mh.copy_and_clear()
-            filtered_mh.set_abundances(abunds2)
+            filtered_mh.set_abundances(
+                {
+                    k: v
+                    for k, v in mh.hashes.items()
+                    if v >= args.min_abundance
+                    and (args.max_abundance is None or v <= args.max_abundance)
+                }
+            )
 
             ss = ss.to_mutable()
             ss.minhash = filtered_mh
 
-            save_sigs.add(ss)
+            filtered.append(ss)
+
+        # Do not write part of this input if loading a later signature fails.
+        save_sigs.add_many(filtered)
 
     save_sigs.close()
 
