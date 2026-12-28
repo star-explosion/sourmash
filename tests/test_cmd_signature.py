@@ -320,6 +320,30 @@ def test_sig_merge_3_abund_ba(c):
     )
 
 
+def test_sig_filter_processes_before_writing(runtmp, monkeypatch):
+    from unittest.mock import Mock
+
+    sig47 = utils.get_test_data("track_abund/47.fa.sig")
+    ss = load_one_signature_from_json(sig47)
+    outdir = runtmp.output("filtered") + "/"
+    convert = Mock(wraps=ss.to_mutable)
+    monkeypatch.setattr(ss, "to_mutable", convert)
+
+    def load_signatures(*args, **kwargs):
+        yield ss
+        # Process each signature as it arrives, but wait for the whole
+        # input to load before writing to a directory.
+        assert convert.called
+        assert not os.listdir(outdir)
+        yield ss
+
+    monkeypatch.setattr(
+        sourmash.sourmash_args, "load_file_as_signatures", load_signatures
+    )
+    runtmp.run_sourmash("sig", "filter", sig47, "-o", outdir)
+    assert len(os.listdir(outdir)) == 2
+
+
 @utils.in_tempdir
 def test_sig_filter_1(c):
     # test basic filtering
