@@ -1,0 +1,228 @@
+name: Evaluate constructing filtered signatures directly on TARA contigs
+on:
+  push:
+    branches: ['verify/filter-source-9690998']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [all, repeat, single]
+    env:
+      MODE: ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 969099828ab03a0a92d89cf747d9ee1ca7dbedfc
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify upstream baseline and CLI sources
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 969099828ab03a0a92d89cf747d9ee1ca7dbedfc
+          test "$(git rev-parse HEAD^)" = 1d7e746de0505909216c8d0cfb6a5c24a8742f9e
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/sourmash/sig/__main__.py\ntests/test_cmd_signature.py')"
+          rustc --version
+          python -m pip install '.[test,storage]'
+          git diff --exit-code -- Cargo.lock
+          git show HEAD^:src/sourmash/sig/__main__.py > old.py
+          cp src/sourmash/sig/__main__.py new.py
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp new.py "$entry"
+          echo "ENTRY=$entry" >> "$GITHUB_ENV"
+          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
+          python --version
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Run the full suite for the clean candidate
+        if: matrix.mode == 'single'
+        run: |
+          python -m pytest -q --tb=short tests doc
+      - name: Build one abundance sketch per FASTA record without changing contig boundaries
+        run: |
+          python -u - <<'PY'
+          import screed,sourmash as sm
+          from sourmash.sourmash_args import SaveSignaturesToLocation
+          from pathlib import Path
+          data='tests/test-data/lca/TARA_ASE_MAG_00031.fa.gz'
+          for scale in (1,10):
+              rows=[]
+              with screed.open(data) as records, SaveSignaturesToLocation(f'in{scale}.zip') as out:
+                  for r in records:
+                      mh=sm.MinHash(n=0,ksize=31,scaled=scale,track_abundance=True)
+                      mh.add_sequence(r.sequence,force=True)
+                      sig=sm.SourmashSignature(mh,name=r.name,filename=data)
+                      out.add(sig)
+                      rows.append((len(r.sequence),len(mh),sum(v>=2 for v in mh.hashes.values()),sig.md5sum()))
+              print(data,scale,'contigs',len(rows),'bp/keys/retained',list(map(sum,list(zip(*rows))[:3])),'longest bp',max(rows)[0])
+              assert len(rows)>1
+              Path(f'pick{scale}').write_text(max(rows)[3])
+          PY
+      - name: Compare independent CLI processes and complete output
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import os,shutil,sys,subprocess,statistics,zipfile
+          from itertools import permutations
+          src=Path('new.py').read_text()
+          before="            ss = ss.to_mutable()\n            ss.minhash = filtered_mh\n\n            filtered.append(ss)"
+          after="            filtered.append(\n                sourmash.SourmashSignature(filtered_mh, name=ss.name, filename=ss.filename)\n            )"
+          assert src.count(before)==1
+          Path('direct.py').write_text(src.replace(before,after))
+          def run(version,scale,args):
+              shutil.copyfile(version+'.py',os.environ['ENTRY'])
+              out=Path(version+'.zip')
+              out.unlink(missing_ok=True)
+              c=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter',f'in{scale}.zip',*args,'-o',str(out)]
+              subprocess.run(c,check=True,stdout=subprocess.DEVNULL)
+              size,seconds=map(float,Path('stats').read_text().split())
+              return (size/1024,seconds)
+          for scale in (1,10):
+              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
+                  if label!=os.environ['MODE']: continue
+                  samples={'old':[],'new':[],'direct':[]}
+                  for i,order in enumerate([tuple(samples),*permutations(samples)]):
+                      for v in order:
+                          vals=run(v,scale,['-q',*args])
+                          if i: samples[v].append(vals)
+                      for path in ('new.zip','direct.zip'):
+                          with zipfile.ZipFile('old.zip') as a,zipfile.ZipFile(path) as b:
+                              assert a.namelist()==b.namelist() and len(a.namelist())>=2
+                              for x,y in zip(a.infolist(),b.infolist()):
+                                  assert a.read(x)==b.read(y),x.filename
+                              n=len(a.namelist())-1
+                  print('RESULT',scale,label,args,'members',n,'MiB,sec',samples,'medians',{k:list(map(statistics.median,zip(*rows))) for k,rows in samples.items()})
+          PY
+      - name: Independently check the retained hash values and abundances
+        run: |
+          python -u - <<'PY'
+          import shutil,os
+          shutil.copyfile('direct.py',os.environ['ENTRY'])
+          from sourmash.sourmash_args import load_file_as_signatures
+          import subprocess,sys
+          from itertools import zip_longest
+          from pathlib import Path
+          for scale in (1,10):
+              data=f'in{scale}.zip'
+              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
+                  if label!=os.environ['MODE']: continue
+                  dest=f'{scale}-{label}.zip'
+                  subprocess.run([sys.executable,'-B','-m','sourmash','sig','filter',data,*args,'-o',dest],check=True)
+                  src=(s for s in load_file_as_signatures(data) if label!='single' or s.md5sum()==args[-1])
+                  n=total=0
+                  for x,y in zip_longest(src,load_file_as_signatures(dest)):
+                      assert x is not None and y is not None and x.name==y.name and x.filename==y.filename
+                      assert y.minhash.track_abundance and y.minhash.scaled==scale and y.minhash.ksize==31
+                      expect={k:v for k,v in x.minhash.hashes.items() if label!='repeat' or v>=2}
+                      assert dict(y.minhash.hashes)==expect
+                      n+=1
+                      total+=len(expect)
+                  print('CHECKED',scale,label,n,total)
+                  assert n>0
+          PY
+  check:
+    env:
+      WORKSPACE_DATA: ${{ github.workspace }}/comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 969099828ab03a0a92d89cf747d9ee1ca7dbedfc
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Confirm candidate and parent
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 969099828ab03a0a92d89cf747d9ee1ca7dbedfc
+          test "$(git rev-parse HEAD^)" = 1d7e746de0505909216c8d0cfb6a5c24a8742f9e
+          git diff --check HEAD^ HEAD
+          mkdir -p "$WORKSPACE_DATA"
+      - name: Compare six orders of integration in the runner only
+        run: |
+          python -u - <<'PY'
+          from itertools import permutations
+          from pathlib import Path
+          import os,subprocess
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          refs={'filter':git('rev-parse','HEAD'),'4048':'19aa47b9e10afaaed5587bd2c13945af2f68b172','4055':'ee6a53aaa66538bdf2820248c61ef98267542cb0'}
+          base=git('rev-parse','HEAD^')
+          impl='src/sourmash/sig/__main__.py'
+          common={impl,'tests/test_cmd_signature.py'}
+          extra={'src/sourmash/cli/sig/inflate.py','doc/command-line.md'}
+          work=Path(os.environ['WORKSPACE_DATA'])
+          for key,sha in refs.items():
+              if key!='filter':
+                  git('fetch','--no-tags','https://github.com/sourmash-bio/sourmash.git','refs/pull/'+key+'/head')
+                  assert git('rev-parse','FETCH_HEAD')==sha
+              changed=set(git('diff','--name-only',base+'...'+sha).splitlines())
+              assert changed==(common|extra if key=='4055' else common),changed
+              print('PIN',key,sha,sorted(changed))
+          trees={}
+          for order in permutations(refs):
+              previous=base
+              for index,key in enumerate(order):
+                  tree=git('merge-tree','--write-tree',previous,refs[key])
+                  if key=='filter':
+                      assert set(git('diff','--name-only',previous,tree).splitlines())==common
+                  if index==1 and 'filter' not in order[:2]:
+                      (work/'old.py').write_bytes(subprocess.check_output(['git','show',tree+':'+impl]))
+                  if index<2:
+                      previous=git('-c','user.name=integration','-c','user.email=integration@example.invalid','commit-tree',tree,'-p',previous,'-p',refs[key],'-m','Temporary integration for comparison')
+              print('ORDER',order,tree)
+              trees[order]=tree
+          assert len(set(trees.values()))==1
+          assert set(git('diff','--name-only',base,tree).splitlines())==common|extra
+          git('restore','--source='+tree,'--worktree','--',*sorted(common|extra))
+          git('diff','--exit-code',tree,'--',*sorted(common|extra))
+          git('diff','--check',base,'--',*sorted(common|extra))
+          (work/'new.py').write_bytes(Path(impl).read_bytes())
+          assert (work/'old.py').read_bytes()!=(work/'new.py').read_bytes()
+          print('CHECK all orders agree and source tree matches')
+          PY
+      - name: Build package with tests
+        run: |
+          rustc --version
+          python -m pip install '.[test,storage]'
+          python -m pip install ruff
+          ruff check src/sourmash/sig/__main__.py
+          ruff format --check tests/test_cmd_signature.py
+          ruff format --check src/sourmash/sig/__main__.py
+      - name: Verify that the regression test fails on the old implementation only
+        run: |
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp "$entry" "$WORKSPACE_DATA/new.py"
+          test=tests/test_cmd_signature.py::test_sig_filter_processes_before_writing
+          cp "$WORKSPACE_DATA/old.py" "$entry"
+          trap 'cp "$WORKSPACE_DATA/new.py" "$entry"' EXIT
+          code=0
+          python -m pytest -q "$test" > "$WORKSPACE_DATA/negative.log" 2>&1 || code=$?
+          tail -35 "$WORKSPACE_DATA/negative.log"
+          test "$code" = 1
+          grep -F 'assert convert.called' "$WORKSPACE_DATA/negative.log"
+          grep -F 'AssertionError' "$WORKSPACE_DATA/negative.log"
+          cp "$WORKSPACE_DATA/new.py" "$entry"
+          python -m pytest -q tests/test_cmd_signature.py -k 'test_sig_filter or test_sig_inflate or test_sig_overlap'
+      - name: Run signature CLI tests against combined revisions
+        run: |
+          python - <<'PY'
+          import sourmash.cli.sig.inflate as cmd
+          import sourmash.sig.__main__ as impl
+          from pathlib import Path
+          for mod in (cmd,impl):
+              source=Path('src')/Path(*mod.__name__.split('.')).with_suffix('.py')
+              assert source.read_bytes()==Path(mod.__file__).read_bytes(),source
+              print('LOADED',mod.__name__,mod.__file__)
+          PY
+          python -m pytest -q --tb=short tests/test_cmd_signature.py
