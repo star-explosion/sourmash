@@ -1,0 +1,129 @@
+name: Recheck sig filter and TARA outputs on the merged overlap change
+on:
+  push:
+    branches: ['verify/filter-after-overlap-bc38334']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 959d2f1d14e9aed210f2aa4700f9581d80fa83e5
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify upstream baseline and CLI sources
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 959d2f1d14e9aed210f2aa4700f9581d80fa83e5
+          test "$(git rev-parse HEAD^)" = bc38334f7be931c641a677d12a3759c83ae823c5
+          test "$(git rev-parse HEAD^{tree})" = b63127c925c4f80a44257b00b54c644c9739829a
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/sourmash/sig/__main__.py\ntests/test_cmd_signature.py')"
+          rustc --version
+          python -m pip install '.[test,storage]'
+          git diff --exit-code -- Cargo.lock
+          git show HEAD^:src/sourmash/sig/__main__.py > old.py
+          cp src/sourmash/sig/__main__.py new.py
+          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
+          cmp new.py "$entry"
+          echo "ENTRY=$entry" >> "$GITHUB_ENV"
+          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
+          python --version
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Run the full suite for the clean candidate
+        run: |
+          set -euo pipefail
+          python -m pip install ruff
+          ruff check src/sourmash/sig/__main__.py
+          ruff format --check src/sourmash/sig/__main__.py tests/test_cmd_signature.py
+          cp old.py "$ENTRY"
+          trap 'cp new.py "$ENTRY"' EXIT
+          code=0
+          python -B -m pytest -q tests/test_cmd_signature.py::test_sig_filter_processes_before_writing > negative.log 2>&1 || code=$?
+          test "$code" = 1
+          grep -F "assert convert.called" negative.log
+          grep -F 'AssertionError' negative.log
+          cp new.py "$ENTRY"
+          python -m pytest -q --tb=short tests doc
+          cmp "$ENTRY" new.py
+          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
+      - name: Build one abundance sketch per FASTA record without changing contig boundaries
+        run: |
+          python -u - <<'PY'
+          import screed,sourmash as sm
+          from sourmash.sourmash_args import SaveSignaturesToLocation
+          from pathlib import Path
+          data='tests/test-data/lca/TARA_ASE_MAG_00031.fa.gz'
+          for scale in (1,10):
+              rows=[]
+              with screed.open(data) as records, SaveSignaturesToLocation(f'in{scale}.zip') as out:
+                  for r in records:
+                      mh=sm.MinHash(n=0,ksize=31,scaled=scale,track_abundance=True)
+                      mh.add_sequence(r.sequence,force=True)
+                      sig=sm.SourmashSignature(mh,name=r.name,filename=data)
+                      out.add(sig)
+                      rows.append((len(r.sequence),len(mh),sum(v>=2 for v in mh.hashes.values()),sig.md5sum()))
+              print(data,scale,'contigs',len(rows),'bp/keys/retained',list(map(sum,list(zip(*rows))[:3])),'longest bp',max(rows)[0])
+              assert len(rows)>1
+              Path(f'pick{scale}').write_text(max(rows)[3])
+          PY
+      - name: Compare independent CLI processes and complete output
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import os,shutil,sys,subprocess,statistics,zipfile
+          def run(version,scale,args):
+              shutil.copyfile(version+'.py',os.environ['ENTRY'])
+              out=Path(version+'.zip')
+              out.unlink(missing_ok=True)
+              c=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter',f'in{scale}.zip',*args,'-o',str(out)]
+              subprocess.run(c,check=True,stdout=subprocess.DEVNULL)
+              size,seconds=map(float,Path('stats').read_text().split())
+              return (size/1024,seconds)
+          for scale in (1,10):
+              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
+                  samples={'old':[],'new':[]}
+                  for i,order in enumerate([("old","new"),("new","old"),("old","new"),("new","old"),("old","new")]):
+                      for v in order:
+                          vals=run(v,scale,['-q',*args])
+                          if i: samples[v].append(vals)
+                      for path in ('new.zip',):
+                          with zipfile.ZipFile('old.zip') as a,zipfile.ZipFile(path) as b:
+                              assert a.namelist()==b.namelist() and len(a.namelist())>=2
+                              for x,y in zip(a.infolist(),b.infolist()):
+                                  assert a.read(x)==b.read(y),x.filename
+                              n=len(a.namelist())-1
+                  print('RESULT',scale,label,args,'members',n,'MiB,sec',samples,'medians',{k:list(map(statistics.median,zip(*rows))) for k,rows in samples.items()})
+          PY
+      - name: Independently check the retained hash values and abundances
+        run: |
+          python -u - <<'PY'
+          import shutil,os
+          shutil.copyfile('new.py',os.environ['ENTRY'])
+          from sourmash.sourmash_args import load_file_as_signatures
+          import subprocess,sys
+          from itertools import zip_longest
+          from pathlib import Path
+          for scale in (1,10):
+              data=f'in{scale}.zip'
+              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
+                  dest=f'{scale}-{label}.zip'
+                  subprocess.run([sys.executable,'-B','-m','sourmash','sig','filter',data,*args,'-o',dest],check=True)
+                  src=(s for s in load_file_as_signatures(data) if label!='single' or s.md5sum()==args[-1])
+                  n=total=0
+                  for x,y in zip_longest(src,load_file_as_signatures(dest)):
+                      assert x is not None and y is not None and x.name==y.name and x.filename==y.filename
+                      assert y.minhash.track_abundance and y.minhash.scaled==scale and y.minhash.ksize==31
+                      expect={k:v for k,v in x.minhash.hashes.items() if label!='repeat' or v>=2}
+                      assert dict(y.minhash.hashes)==expect
+                      n+=1
+                      total+=len(expect)
+                  print('CHECKED',scale,label,n,total)
+                  assert n>0
+          PY
