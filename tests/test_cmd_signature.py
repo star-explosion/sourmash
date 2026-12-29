@@ -320,6 +320,31 @@ def test_sig_merge_3_abund_ba(c):
     )
 
 
+def test_sig_filter_processes_before_writing(runtmp, monkeypatch):
+    sig47 = utils.get_test_data("track_abund/47.fa.sig")
+    ss = load_one_signature_from_json(sig47).to_mutable()
+    outdir = runtmp.output("filtered") + "/"
+
+    def load_signatures(*args, **kwargs):
+        # Reuse one object to check that each signature is processed as
+        # it arrives, but nothing is written before the input is read.
+        ss.name = "first"
+        yield ss
+        assert not os.listdir(outdir)
+        ss.name = "second"
+        yield ss
+
+    monkeypatch.setattr(
+        sourmash.sourmash_args, "load_file_as_signatures", load_signatures
+    )
+    runtmp.run_sourmash("sig", "filter", sig47, "-m", "2", "-o", outdir)
+    names = [
+        load_one_signature_from_json(os.path.join(outdir, f)).name
+        for f in os.listdir(outdir)
+    ]
+    assert sorted(names) == ["first", "second"]
+
+
 @utils.in_tempdir
 def test_sig_filter_1(c):
     # test basic filtering
