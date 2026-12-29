@@ -890,38 +890,42 @@ def filter(args):
     save_sigs.open()
 
     for filename in args.signatures:
-        siglist = sourmash_args.load_file_as_signatures(
+        pending = []
+        for ss in sourmash_args.load_file_as_signatures(
             filename, ksize=args.ksize, select_moltype=moltype, progress=progress
-        )
-        siglist = list(siglist)
-
-        # select!
-        if args.md5 is not None:
-            siglist = [ss for ss in siglist if args.md5 in ss.md5sum()]
-        if args.name is not None:
-            siglist = [ss for ss in siglist if args.name in str(ss)]
-
-        for ss in siglist:
-            mh = ss.minhash
-            if not mh.track_abundance:
-                notify(f"ignoring signature {ss} - track_abundance not set.")
+        ):
+            if args.md5 is not None and args.md5 not in ss.md5sum():
+                continue
+            if args.name is not None and args.name not in str(ss):
                 continue
 
-            abunds = mh.hashes
-            abunds2 = {}
-            for k, v in abunds.items():
-                if v >= args.min_abundance and (
-                    args.max_abundance is None or v <= args.max_abundance
-                ):
-                    abunds2[k] = v
+            mh = ss.minhash
+            if not mh.track_abundance:
+                pending.append(str(ss))
+                continue
 
             filtered_mh = mh.copy_and_clear()
-            filtered_mh.set_abundances(abunds2)
+            filtered_mh.set_abundances(
+                {
+                    k: v
+                    for k, v in mh._hash_abundance_pairs()
+                    if v >= args.min_abundance
+                    and (args.max_abundance is None or v <= args.max_abundance)
+                }
+            )
 
             ss = ss.to_mutable()
             ss.minhash = filtered_mh
 
-            save_sigs.add(ss)
+            pending.append(ss)
+
+        # Wait for the whole input to load before writing. Keep skip
+        # messages in input order without retaining the skipped signatures.
+        for item in pending:
+            if isinstance(item, str):
+                notify(f"ignoring signature {item} - track_abundance not set.")
+            else:
+                save_sigs.add(item)
 
     save_sigs.close()
 

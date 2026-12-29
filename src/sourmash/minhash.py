@@ -544,29 +544,26 @@ class MinHash(RustObject):
         "Return the list of hashes."
         return self.hashes.keys()
 
+    def _unpack_hash_slice(self, getter):
+        size = ffi.new("uintptr_t *")
+        ptr = self._methodcall(getter, size)
+        try:
+            return ffi.unpack(ptr, size[0])
+        finally:
+            lib.kmerminhash_slice_free(ptr, size[0])
+
+    def _hash_abundance_pairs(self):
+        """Pair hashes and counts from an abundance sketch without building a dict."""
+        mins = self._unpack_hash_slice(lib.kmerminhash_get_mins)
+        abunds = self._unpack_hash_slice(lib.kmerminhash_get_abunds)
+        return zip(mins, abunds, strict=True)
+
     @property
     def hashes(self):
-        size = ffi.new("uintptr_t *")
-        mins_ptr = self._methodcall(lib.kmerminhash_get_mins, size)
-        size = size[0]
-
-        try:
-            if self.track_abundance:
-                size_abunds = ffi.new("uintptr_t *")
-                abunds_ptr = self._methodcall(lib.kmerminhash_get_abunds, size_abunds)
-                size_abunds = size_abunds[0]
-                assert size == size_abunds
-                result = dict(
-                    zip(ffi.unpack(mins_ptr, size), ffi.unpack(abunds_ptr, size))
-                )
-                lib.kmerminhash_slice_free(abunds_ptr, size)
-                return _HashesWrapper(result)
-            else:
-                d = ffi.unpack(mins_ptr, size)
-                return _HashesWrapper({k: 1 for k in d})
-
-        finally:
-            lib.kmerminhash_slice_free(mins_ptr, size)
+        if self.track_abundance:
+            return _HashesWrapper(dict(self._hash_abundance_pairs()))
+        mins = self._unpack_hash_slice(lib.kmerminhash_get_mins)
+        return _HashesWrapper({k: 1 for k in mins})
 
     @property
     def seed(self):
