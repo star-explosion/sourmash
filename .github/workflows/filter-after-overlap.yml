@@ -1,13 +1,13 @@
-name: Measure per-file buffering and signature copy costs in sig filter
+name: Check single and multiple sig filter matches before a late ZIP read error
 on:
   push:
-    branches: ['verify/filter-copy-cost-959d2f1']
+    branches: ['verify/filter-multiple-name-959d2f1']
 permissions:
   contents: read
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -56,69 +56,105 @@ jobs:
               assert len(rows)>1
               Path(f'pick{scale}').write_text(max(rows)[3])
           PY
-      - name: Check phase peaks and compare all six orders uninstrumented
+
+      - name: Compare real contigs, a missing final member and two-file outputs
         run: |
           python -u - <<'PY'
           from pathlib import Path
-          import os,shutil,sys,subprocess,statistics,zipfile
-          target=Path(os.environ['ENTRY'])
-          old,new=[Path(v+'.py').read_text() for v in ['old','new']]
-          a="""            ss = ss.to_mutable()
-                      ss.minhash = filtered_mh
-          
-                      filtered.append(ss)"""
-          b="""            filtered.append(
-                          sourmash.SourmashSignature(
-                              filtered_mh, name=ss.name, filename=ss.filename
-                          )
-                      )"""
-          assert new.count(a)==1
-          direct=new.replace(a,b)
-          versions=dict(old=old,new=new,direct=direct)
-          def trace(code):
-              start=code.index('def filter(args):')
-              pre=code[:start]
-              body,post=code[start:].split('\ndef flatten(args):',1)
-              marker="""    import resource
-              def mark(stage):
-                  print('PHASE', stage, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, flush=True)
-              mark('open')
-          """
-              body=body.replace("    save_sigs.open()\n","    save_sigs.open()\n"+marker)
-              body=body.replace('        siglist = list(siglist)\n',"        siglist = list(siglist)\n        mark('loaded')\n")
-              body=body.replace('        save_sigs.add_many(filtered)',"        mark('before_write')\n        save_sigs.add_many(filtered)")
-              body=body.replace('    save_sigs.close()', "        mark('after_write')\n    save_sigs.close()\n    mark('closed')")
-              return pre+body+'\ndef flatten(args):'+post
-          def run(v,args,profile=False):
-              src=versions[v]
-              target.write_text(trace(src) if profile else src)
-              out=Path(v+'.zip')
-              out.unlink(missing_ok=True)
-              cmd=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter','in1.zip','-q',*args,'-o',str(out)]
-              subprocess.run(cmd,check=True)
-              size,seconds=map(float,Path('stats').read_text().split())
-              return size/1024,seconds
-          def compare():
-              with zipfile.ZipFile('old.zip') as a:
-                  assert len(a.namelist())==460
-                  for f in ('new.zip','direct.zip'):
-                      with zipfile.ZipFile(f) as b:
-                          assert a.namelist()==b.namelist()
-                          for x,y in zip(a.infolist(),b.infolist()):
-                              assert a.read(x)==b.read(y),x.filename
-          for label,args in [('all',[]),('select',['-m','2'])]:
-              for v in versions:
-                  print('TRACE',label,v)
-                  run(v,args,True)
-              compare()
-              samples={v:[] for v in versions}
-              for order in ['ond','ndo','don','dno','nod','odn']:
-                  for key in order:
-                      v=dict(o='old',n='new',d='direct')[key]
-                      samples[v].append(run(v,args))
-                  compare()
-              for v,rows in samples.items():
-                  print('RESULT',label,v,list(map(statistics.median,zip(*rows))),rows)
-              print('MATCH',label,'7 sets of 3, member order and all uncompressed bytes')
-          target.write_text(new)
+          from sourmash.sourmash_args import load_file_as_signatures,load_one_signature
+          import csv,gzip,os,statistics,subprocess,sys,zipfile
+          entry=Path(os.environ['ENTRY'])
+          source={key:Path(key+'.py').read_bytes() for key in ('old','new')}
+          with zipfile.ZipFile('in1.zip') as z:
+              rows=list(csv.DictReader(z.read('SOURMASH-MANIFEST.csv').decode().splitlines()[1:]))
+              assert len(rows)==459
+              missing=rows[-1]['internal_location']
+              assert len({r['internal_location'] for r in rows})==459
+              with zipfile.ZipFile('partial.zip','w') as out:
+                  for m in z.infolist():
+                      if m.filename!=missing:
+                          out.writestr(m.filename,z.read(m))
+              with zipfile.ZipFile('partial.zip') as damaged:
+                  assert damaged.read('SOURMASH-MANIFEST.csv')==z.read('SOURMASH-MANIFEST.csv')
+                  assert missing not in damaged.namelist()
+              assert missing in z.namelist()
+              Path('first.sig.gz').write_bytes(z.read(rows[0]['internal_location']))
+          first=load_one_signature('first.sig.gz')
+          needle=first.md5sum()[9:21]
+          name=str(first)[1:-1]
+          assert name and not first.md5sum().startswith(needle)
+          seen=[(s.md5sum(),str(s)) for s in load_file_as_signatures('in1.zip')]
+          assert len(seen)==459 and seen[0]==(first.md5sum(),str(first))
+          assert [i for i,(m,n) in enumerate(seen) if needle in m]==[0]
+          matches=[i for i,(m,n) in enumerate(seen) if name in n]
+          assert len(matches)>1 and matches[0]==0
+          print('NAME',len(matches),'matches, includes final',458 in matches)
+          print('INPUT',len(seen),'members, MD5 match index 0 via internal substring, missing index 458',len(name),'name chars')
+          cli=[sys.executable,'-B','-m','sourmash','sig','filter']
+          def invoke(v,files,opts,target=None):
+              entry.write_bytes(source[v])
+              cmd=['/usr/bin/time','-f','%M %e','-o','stats',*cli,*files,*opts]
+              if target:cmd.extend(['-o',str(target)+'/'])
+              p=subprocess.run(cmd,capture_output=True)
+              rss,t=map(float,Path('stats').read_text().splitlines()[-1].split())
+              return p,rss/1024,t
+          by_md5=['--md5',needle]
+          by_name=['--name='+name]
+          pairs={v:[] for v in source}
+          for k in range(-1,6):
+              outputs=[]
+              for v in (['old','new'] if k%2==0 else ['new','old']):
+                  r,m,s=invoke(v,['in1.zip'],by_md5)
+                  assert r.returncode==0 and r.stdout,r.stderr[-640:]
+                  assert b'loaded 459 total that matched' in r.stderr and b'extracted 1 signatures from 1 file(s)' in r.stderr
+                  outputs.append((r.stdout,r.stderr))
+                  if k>=0:pairs[v].append((m,s))
+              assert outputs[0]==outputs[1]
+              if k==-1:
+                  gold=outputs[0][0]
+                  Path('selected.sig').write_bytes(gold)
+                  result=load_one_signature('selected.sig')
+                  assert (result.name,result.filename,result.md5sum())==(first.name,first.filename,first.md5sum())
+                  assert dict(result.minhash.hashes)==dict(first.minhash.hashes)
+              assert outputs[0][0]==gold
+              print('PAIR',k,[(v,pairs[v][-1])for v in pairs if k>=0])
+          for v in pairs:print('RESULT',v,'median peak RSS MiB and elapsed s',list(map(statistics.median,zip(*pairs[v]))))
+          print('MATCH stdout and stderr including progress, 7 pairs with warmup, loaded 459 and kept 1, independently checked all',len(first.minhash),'keys and counts')
+          from collections import Counter
+          def sigkey(sig):return (sig.md5sum(),sig.name,sig.filename)
+          refs={sigkey(sig):sig for sig in load_file_as_signatures('in1.zip') if name in str(sig)}
+          firstkey=sigkey(first)
+          name_keys=[sigkey(sig) for sig in load_file_as_signatures('in1.zip') if name in str(sig)]
+          assert len(name_keys)==len(matches)
+          for label,opts in [('md5',by_md5),('name',by_name),('both',by_md5+by_name)]:
+              for initial,final in [(False,'partial.zip'),(True,'partial.zip'),(True,'in1.zip')]:
+                  files=(['first.sig.gz'] if initial else [])+[final]
+                  keys=[firstkey] if initial else []
+                  if final=='in1.zip':keys.extend(name_keys if label=='name' else [firstkey])
+                  expected=len(keys)
+                  observed=[]
+                  for v in ('old','new'):
+                      d=Path(f'out-{v}-{label}-{initial}-{final}-dir')
+                      r,m,s=invoke(v,files,opts,d)
+                      items={x.name:gzip.decompress(x.read_bytes())for x in d.iterdir()}
+                      print('OBS',label,files,v,r.returncode,len(items),r.stderr.splitlines()[-1][:140])
+                      assert not r.stdout and len(items)==expected
+                      actual=[]
+                      for x in d.iterdir():
+                          check=load_one_signature(str(x))
+                          actual.append(sigkey(check))
+                          assert dict(check.minhash.hashes)==dict(refs[sigkey(check)].minhash.hashes)
+                      assert Counter(actual)==Counter(keys)
+                      if final=='partial.zip':
+                          assert r.returncode==1 and b'FileNotFoundError:' in r.stderr,r.stderr[-700:]
+                          assert b'450 sigs total' in r.stderr
+                          observed.append((items,r.returncode,r.stderr.split(b'Traceback (most recent call last):')[0],r.stderr.splitlines()[-1]))
+                      else:
+                          assert r.returncode==0 and b'loaded 460 total that matched' in r.stderr
+                          assert f'extracted {expected} signatures from 2 file(s)'.encode() in r.stderr
+                          observed.append((items,r.returncode,r.stderr))
+                  assert observed[0]==observed[1]
+                  print('MATCH',label,files,expected,'files, names, decompressed bytes, abundance maps, status, progress and last diagnostic')
+          entry.write_bytes(source['new'])
+          print('PASS 6 late missing-member pairs and 3 complete pairs')
           PY
