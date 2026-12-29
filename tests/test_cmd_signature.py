@@ -320,6 +320,29 @@ def test_sig_merge_3_abund_ba(c):
     )
 
 
+def test_sig_filter_combined_selectors(runtmp):
+    """Match the name and original digest before filtering by abundance."""
+    sig47 = utils.get_test_data("track_abund/47.fa.sig")
+    sig63 = utils.get_test_data("track_abund/63.fa.sig")
+    match = load_one_signature_from_json(sig47).to_mutable()
+    match.name = "target"
+    same_digest = match.to_mutable()
+    same_digest.name = "other"
+    same_name = load_one_signature_from_json(sig63).to_mutable()
+    same_name.name = match.name
+
+    path = runtmp.output("mixed.sig")
+    with open(path, "wb") as fp:
+        save_signatures_to_json([same_digest, match, same_name], fp)
+    runtmp.run_sourmash(
+        "sig", "filter", path, "--name", "arg", "--md5", match.md5sum()[:8], "-m", "2"
+    )
+    result = load_one_signature_from_json(runtmp.last_result.out)
+    assert result.name == match.name
+    expected = {k: v for k, v in match.minhash.hashes.items() if v >= 2}
+    assert result.minhash.hashes == expected
+
+
 @utils.in_tempdir
 def test_sig_filter_1(c):
     # test basic filtering
