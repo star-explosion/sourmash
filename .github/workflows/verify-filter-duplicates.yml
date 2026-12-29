@@ -1,7 +1,7 @@
-name: Check filter equivalence for repeated hashes and abundance cutoffs
+name: Compare sig filter selection, output order and conversion errors
 on:
   push:
-    branches: ['verify/sig-filter-duplicate-7a060e8']
+    branches: ['verify/sig-filter-order-7a060e8']
 permissions:
   contents: read
 jobs:
@@ -90,312 +90,93 @@ jobs:
           python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
           python --version
           grep -m1 'model name' /proc/cpuinfo
-      - name: Compare duplicate input records through the installed CLI
+      - name: Compare per-file conversion order and reversed duplicate counts
         run: |
           set -euo pipefail
-          git show 218dd962537cf92c27ad5588082702c6a4025afe:src/sourmash/sig/__main__.py > rejected.py
-          git show 218dd962537cf92c27ad5588082702c6a4025afe:src/sourmash/minhash.py > rejected_mh.py
-          cmp rejected_mh.py new_mh.py
-          trap 'cp new.py "$ENTRY" && cp new_mh.py "$MHPATH"' EXIT
+          cp new_mh.py selected_mh.py
           python -B -u - <<'PY'
-          import json,sys,os,shutil,subprocess
           from pathlib import Path
-          from sourmash.signature import save_signatures_to_json,load_one_signature_from_json
+          import os, shutil, gzip, subprocess, json, sys
           import sourmash as sm
-          mh=sm.MinHash(n=0,ksize=31,scaled=1,track_abundance=True)
-          mh.set_abundances({11:2,13:3,17:5,19:7,23:1})
-          obj=json.loads(save_signatures_to_json([sm.SourmashSignature(mh,name="fixture",filename="file.fa")]))
-          sk=obj[0]['signatures'][0]
-          sk.update(mins=[11,11,13,17,19,23],abundances=[2,6,3,5,7,1])
-          p=Path('duplicate.sig')
-          p.write_text(json.dumps(obj))
-          ss=load_one_signature_from_json(str(p))
-          assert dict(ss.minhash.hashes)=={11:6,13:3,17:5,19:7,23:1}
-          print('RAW',sk['mins'],sk['abundances'],'API',dict(ss.minhash.hashes))
-          def inspect_output(raw):
-              return dict(load_one_signature_from_json(raw).minhash.hashes)
-          variants=['old','rejected','new']
-          for suffix in ('sig','sig.gz'):
-              file='duplicate.'+suffix
-              if suffix.endswith('gz'):
-                  import gzip
-                  Path(file).write_bytes(gzip.compress(p.read_bytes()))
-              for low,high in [(2,5),(1,2),(4,6),(7,8),(1,None),(2,None)]:
-                  outputs={}
-                  expect={k:v for k,v in ss.minhash.hashes.items() if v>=low and (high is None or v<=high)}
-                  for rev in variants:
-                      for env,tail in [('ENTRY','.py'),('MHPATH','_mh.py')]:
-                          src=Path(rev+tail)
-                          shutil.copyfile(src,os.environ[env])
-                          assert Path(os.environ[env]).read_bytes()==src.read_bytes()
-                      cmd=[sys.executable,'-B','-m','sourmash','sig','filter',file,'-m',str(low)]
-                      if high is not None:cmd+=['-M',str(high)]
-                      r=subprocess.run(cmd,capture_output=True,check=True)
-                      outputs[rev]=r.stdout
-                  values={r:inspect_output(out) for r,out in outputs.items()}
-                  print('DUPLICATE',suffix,low,high,values)
-                  assert values['old']==values['new']==expect and outputs['old']==outputs['new']
-                  assert (values['old']!=values['rejected'])==(high in (2,5))
-          print('DUPLICATE matched upstream 12/12; rejected candidate disagreed in 4/12')
-          PY
-          cmp "$ENTRY" new.py
-          cmp "$MHPATH" new_mh.py
-      - name: Run the full suite for the clean candidate
-        run: |
-          set -euo pipefail
-          python -m pip install ruff
-          ruff check src/sourmash/minhash.py src/sourmash/sig/__main__.py
-          ruff format --check src/sourmash/minhash.py src/sourmash/sig/__main__.py tests/test_cmd_signature.py
-          cp old.py "$ENTRY"
-          cp old_mh.py "$MHPATH"
-          trap 'cp new.py "$ENTRY" && cp new_mh.py "$MHPATH"' EXIT
-          code=0
-          python -B -m pytest -q tests/test_cmd_signature.py::test_sig_filter_processes_before_writing > negative.log 2>&1 || code=$?
-          test "$code" = 1
-          grep -F "assert sorted(names)" negative.log
-          grep -F 'AssertionError' negative.log
-          cp new.py "$ENTRY"
-          cp new_mh.py "$MHPATH"
-          python -m pytest -q --tb=short tests doc
-          cmp "$ENTRY" new.py
-          cmp new_mh.py "$MHPATH"
-          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
-      - name: Build one abundance sketch per FASTA record without changing contig boundaries
-        run: |
-          python -u - <<'PY'
-          import screed,sourmash as sm
-          from sourmash.sourmash_args import SaveSignaturesToLocation
-          from pathlib import Path
-          data='tests/test-data/lca/TARA_ASE_MAG_00031.fa.gz'
-          for scale in (1,10):
-              rows=[]
-              with screed.open(data) as records, SaveSignaturesToLocation(f'in{scale}.zip') as out:
-                  for r in records:
-                      mh=sm.MinHash(n=0,ksize=31,scaled=scale,track_abundance=True)
-                      mh.add_sequence(r.sequence,force=True)
-                      sig=sm.SourmashSignature(mh,name=r.name,filename=data)
-                      out.add(sig)
-                      rows.append((len(r.sequence),len(mh),sum(v>=2 for v in mh.hashes.values()),sig.md5sum()))
-              print(data,scale,'contigs',len(rows),'bp/keys/retained',list(map(sum,list(zip(*rows))[:3])),'longest bp',max(rows)[0])
-              assert len(rows)>1
-              Path(f'pick{scale}').write_text(max(rows)[3])
-          PY
-      - name: Compare independent CLI processes and complete output
-        run: |
-          python -u - <<'PY'
-          from pathlib import Path
-          import os,shutil,sys,subprocess,statistics,zipfile
-          def run(version,scale,args):
-              shutil.copyfile(version+'.py',os.environ['ENTRY'])
-              Path(os.environ["MHPATH"]).write_bytes(Path(version+"_mh.py").read_bytes())
-              out=Path(version+'.zip')
-              out.unlink(missing_ok=True)
-              c=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter',f'in{scale}.zip',*args,'-o',str(out)]
-              subprocess.run(c,check=True,stdout=subprocess.DEVNULL)
-              size,seconds=map(float,Path('stats').read_text().split())
-              return (size/1024,seconds)
-          for scale in (1,10):
-              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
-                  samples={'old':[],'new':[]}
-                  for i,order in enumerate([("old","new"),("new","old"),("old","new"),("new","old"),("old","new")]):
-                      for v in order:
-                          vals=run(v,scale,['-q',*args])
-                          if i: samples[v].append(vals)
-                      for path in ('new.zip',):
-                          with zipfile.ZipFile('old.zip') as a,zipfile.ZipFile(path) as b:
-                              assert a.namelist()==b.namelist() and len(a.namelist())>=2
-                              for x,y in zip(a.infolist(),b.infolist()):
-                                  assert a.read(x)==b.read(y),x.filename
-                              n=len(a.namelist())-1
-                  print('RESULT',scale,label,args,'members',n,'MiB,sec',samples,'medians',{k:list(map(statistics.median,zip(*rows))) for k,rows in samples.items()})
-          PY
-      - name: Independently check the retained hash values and abundances
-        run: |
-          python -u - <<'PY'
-          import shutil,os
-          from pathlib import Path
-          shutil.copyfile('new.py',os.environ['ENTRY'])
-          Path(os.environ["MHPATH"]).write_bytes(Path('new'+"_mh.py").read_bytes())
-          from sourmash.sourmash_args import load_file_as_signatures
-          import subprocess,sys
-          from itertools import zip_longest
-          from pathlib import Path
-          for scale in (1,10):
-              data=f'in{scale}.zip'
-              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
-                  dest=f'{scale}-{label}.zip'
-                  subprocess.run([sys.executable,'-B','-m','sourmash','sig','filter',data,*args,'-o',dest],check=True)
-                  src=(s for s in load_file_as_signatures(data) if label!='single' or s.md5sum()==args[-1])
-                  n=total=0
-                  for x,y in zip_longest(src,load_file_as_signatures(dest)):
-                      assert x is not None and y is not None and x.name==y.name and x.filename==y.filename
-                      assert y.minhash.track_abundance and y.minhash.scaled==scale and y.minhash.ksize==31
-                      expect={k:v for k,v in x.minhash.hashes.items() if label!='repeat' or v>=2}
-                      assert dict(y.minhash.hashes)==expect
-                      n+=1
-                      total+=len(expect)
-                  print('CHECKED',scale,label,n,total)
-                  assert n>0
-          PY
+          from sourmash.signature import save_signatures_to_json, load_one_signature_from_json
+          s=Path('new.py').read_text()
+          alt='        # Load the selected signatures before writing any output for this file.\n        selected = deque(\n            ss\n            for ss in sourmash_args.load_file_as_signatures(\n                filename, ksize=args.ksize, select_moltype=moltype, progress=progress\n            )\n            if (args.md5 is None or args.md5 in ss.md5sum())\n            and (args.name is None or args.name in str(ss))\n        )\n        while selected:\n            ss = selected.popleft()\n            mh = ss.minhash\n            if not mh.track_abundance:\n                notify(f"ignoring signature {ss} - track_abundance not set.")\n                continue\n\n'
 
-      - name: Compare peak memory for a single sketch containing the same contigs
-        run: |
-          set -euo pipefail
-          trap 'cp new.py "$ENTRY" && cp new_mh.py "$MHPATH"' EXIT
-          python -B -u - <<'PY'
-          from collections import Counter
-          from pathlib import Path
-          import screed, sourmash as sm
-          from sourmash.sourmash_args import SaveSignaturesToLocation, load_file_as_signatures
-          data='tests/test-data/lca/TARA_ASE_MAG_00031.fa.gz'
-          abundances=Counter()
-          parts=0
-          for sig in load_file_as_signatures("in1.zip"):
-              abundances.update(dict(sig.minhash.hashes))
-              parts+=1
-          assert (parts,len(abundances),sum(abundances.values()),sum(c>=2 for c in abundances.values()))==(459,2174747,2182178,6893)
-          merged=sm.MinHash(n=0,ksize=31,scaled=1,track_abundance=True)
-          merged.set_abundances(dict(sorted(abundances.items())))
-          with SaveSignaturesToLocation("one.zip") as save:
-              save.add(sm.SourmashSignature(merged, name="TARA_ASE_MAG_00031", filename=data))
-          row, = load_file_as_signatures("one.zip")
-          mh=row.minhash
-          assert parts==459 and len(mh)>2_000_000 and mh.track_abundance and mh.ksize==31 and mh.scaled==1
-          assert dict(mh.hashes)==abundances
-          print('LARGE',parts,'records, one sketch', len(mh), 'keys',sum(abundances.values()),'counts',sum(n>=2 for n in abundances.values()),'at least two')
+          a=s.index('        pending = []',s.index('def filter(args):'))
+          b=s.index('            abunds = {}',a)
+          c=s.index('            pending.append(ss)',b)
+          e=s.index('    save_sigs.close()',c)
+          r=s[:a]+alt+s[b:c]+'            save_sigs.add(ss)\n\n'+s[e:]
+          r=r.replace('from collections import defaultdict, namedtuple, Counter','from collections import defaultdict, namedtuple, Counter, deque')
+          Path('selected.py').write_text(r)
+          assert len(r)==55887
+          def run(ver,files,opts):
+              for env,ext in [('ENTRY','.py'), ('MHPATH','_mh.py')]:
+                  shutil.copyfile(ver+ext,os.environ[env])
+                  assert Path(os.environ[env]).read_bytes()==Path(ver+ext).read_bytes()
+              return subprocess.run([sys.executable,'-B','-m','sourmash','sig','filter',*files,*opts],capture_output=True)
+          def make(label,k,tracked=True):
+              mh=sm.MinHash(n=0,ksize=31,scaled=1,track_abundance=tracked)
+              if tracked: mh.set_abundances({k:2,k+1:3,k+2:1})
+              else: mh.add_many([k,k+1,k+2])
+              return json.loads(save_signatures_to_json([sm.SourmashSignature(mh,name=label,filename='file.fa')]))[0]
+          first=make('first',10)
+          prior=make('prior',110)
+          last=make('last',210)
+          skip=make('skip',310,False)
+          bad=make('bad',410)
+          bad['signatures'][0].update(num=0,max_hash=0)
+          Path('prior.sig').write_text(json.dumps([prior]))
+          verlist=('old','new','selected')
+          for test,seq,opts in [('all',[first,skip,last],[]),('late',[first,bad],[]),('middle',[first,skip,bad,last],[]),('early',[bad,first],[]),('name',[first,bad],['--name','first']),('md5',[first,bad],['--md5',first['signatures'][0]['md5sum']]),('secondfile',[first,bad],[])]:
+              for suf in ('sig','sig.gz'):
+                  file='input.'+suf
+                  payload=json.dumps(seq).encode()
+                  Path(file).write_bytes(gzip.compress(payload) if suf.endswith('gz') else payload)
+                  files=['prior.sig',file] if test=='secondfile' else [file]
+                  results={}
+                  for rev in verlist:
+                      folder=Path(test+'-'+suf+'-'+rev)
+                      res=run(rev,files,['-m','2',*opts,'-o',str(folder)+'/'])
+                      names=[]
+                      data=[]
+                      for f in sorted(folder.glob('*.sig.gz')):
+                          raw=gzip.decompress(f.read_bytes())
+                          names.append(json.loads(raw)[0]['name'])
+                          data.append((f.name,raw))
+                      stderr=res.stderr.decode(errors='replace').replace('\r','\n').strip().splitlines()
+                      err=[x for x in stderr if 'cannot omit both' in x]
+                      notes=[x for x in stderr if 'ignoring signature' in x]
+                      results[rev]=(res.returncode,err,notes,data,res.stdout)
+                      print('CASE',test,suf,rev,res.returncode,sorted(names),'skip',len(notes),'last',stderr[-1][:115] if stderr else 'empty')
+                  assert results['old']==results['selected'],(test,suf)
+                  if test in ('all','name','md5'): assert results['old']==results['new'] and results['old'][0]==0
+                  else: assert results['old'][0]!=0
+                  if test=='all': assert len(results['old'][3])==2
+                  if test=='late' and results['old'][1]:
+                      print('CONVERSION',suf,'outputs',[len(results[x][3]) for x in verlist])
+          for seq in ([2,6],[6,2]):
+              row=make('duplicate',11)
+              row['signatures'][0].update(mins=[11,11,12,13],abundances=list(seq)+[3,1])
+              for ext in ('sig','sig.gz'):
+                  p=Path('dup.'+ext)
+                  data=json.dumps([row]).encode()
+                  p.write_bytes(gzip.compress(data) if ext.endswith('gz') else data)
+                  api=dict(load_one_signature_from_json(str(p)).minhash.hashes)
+                  assert api=={11:6,12:3,13:1}
+                  for opts,expect in [(['-m','4'],{11:6}),(['-M','5'],{12:3,13:1}),(['-m','6','-M','6'],{11:6})]:
+                      raw=[]
+                      for rev in verlist:
+                          res=run(rev,[str(p)],opts)
+                          assert res.returncode==0,res.stderr
+                          raw.append(res.stdout)
+                          assert dict(load_one_signature_from_json(res.stdout).minhash.hashes)==expect
+                      assert raw[0]==raw[1]==raw[2]
+                      print('DUP',ext,seq,opts,expect)
+          for env,ext in [('ENTRY','.py'),('MHPATH','_mh.py')]:
+              shutil.copyfile('new'+ext,os.environ[env])
           PY
-          python -B -u - <<'PY'
-          import os,sys,subprocess,zipfile,shutil
-          from pathlib import Path
-          from statistics import median
-          entry=Path(os.environ["ENTRY"])
-          assert entry.read_bytes()==Path('new.py').read_bytes()
-          for mode, opts in [('repeat',['-m','2']),('all',[])]:
-              times={'old':[],'new':[]}
-              for i in range(-1,4):
-                  messages=[]
-                  for version in (('old','new') if i%2==0 else ('new','old')):
-                      shutil.copyfile(version+'.py',entry)
-                      Path(os.environ["MHPATH"]).write_bytes(Path(version+"_mh.py").read_bytes())
-                      out=Path(mode+'-'+version+'.zip')
-                      out.unlink(missing_ok=True)
-                      cmd=['/usr/bin/time','-f','%M %e','-o','profile',sys.executable,'-B','-m','sourmash','sig','filter','one.zip','-q',*opts,'-o',str(out)]
-                      p=subprocess.run(cmd,capture_output=True,check=True)
-                      assert not p.stdout,p.stdout[:100]
-                      messages.append(p.stderr.replace(str(out).encode(),b'output.zip'))
-                      rss,sec=map(float,Path('profile').read_text().split())
-                      if i>=0:times[version].append((rss/1024,sec))
-                  assert messages[0]==messages[1],(messages[0][:200],messages[1][:200])
-                  with zipfile.ZipFile(mode+'-old.zip') as a,zipfile.ZipFile(mode+'-new.zip') as b:
-                      assert a.namelist()==b.namelist() and len(a.infolist())>=2
-                      for x,y in zip(a.infolist(),b.infolist(),strict=True):
-                          assert a.read(x)==b.read(y),x.filename
-              print('LARGE',mode,'MiB,sec',times,'medians',{k:list(map(median,zip(*rows)))for k,rows in times.items()})
-          shutil.copyfile('new.py',entry)
-          Path(os.environ["MHPATH"]).write_bytes(Path('new'+"_mh.py").read_bytes())
-          PY
-          cmp new.py "$ENTRY"
-          cmp new_mh.py "$MHPATH"
-          python -B -u - <<'PY'
-          from sourmash.sourmash_args import load_file_as_signatures
-          s,=load_file_as_signatures('one.zip')
-          expected=dict(s.minhash.hashes)
-          for mode in ('repeat','all'):
-              out,=load_file_as_signatures(mode+'-new.zip')
-              mh=out.minhash
-              assert (s.name,s.filename)==(out.name,out.filename)
-              assert mh.ksize==31 and mh.scaled==1 and mh.track_abundance
-              keep=expected if mode=='all' else {k:v for k,v in expected.items()if v>=2}
-              assert dict(mh.hashes)==keep
-              print('LARGE CHECKED',mode,len(keep),'keys with abundances, five pairs with matching ZIP members')
-          PY
-          git diff --exit-code HEAD -- Cargo.lock src/sourmash/sig/__main__.py tests/test_cmd_signature.py
-
-  compare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 38
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 58429051b4cf923f0fae05157589aa57e871da7b
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - name: Verify upstream baseline and CLI sources
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 58429051b4cf923f0fae05157589aa57e871da7b
-          test "$(git rev-parse HEAD^)" = 7a060e8364eddef18d7f7075003302c2b33e0f3b
-          test "$(git rev-parse HEAD^{tree})" = 538d45f33917a2398f367f7994df771021e27ed9
-          git diff --check HEAD^ HEAD
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/sourmash/minhash.py\nsrc/sourmash/sig/__main__.py\ntests/test_cmd_signature.py')"
-          rustc --version
-          git rev-parse HEAD HEAD^
-          python -m pip install 'maturin==1.17.1' cffi 'pytest==9.2.0' 'sphinx-design==0.8.0' 'cachetools==8.0.5'
-          python -m pip wheel --no-build-isolation --no-deps . -w "$RUNNER_TEMP/built"
-          wheels=("$RUNNER_TEMP"/built/sourmash-*.whl)
-          test "${#wheels[@]}" = 1
-          python -m pip install "${wheels[0]}[test,storage]" 'pytest==9.2.0' 'sphinx-design==0.8.0' 'cachetools==8.0.5'
-          python -m pip check
-          python - <<'PY'
-          import importlib.metadata as md
-          versions={pkg:md.version(pkg)for pkg in ('maturin','pytest','sphinx-design','cachetools')}
-          print('ENV',versions)
-          assert list(versions.values())==['1.17.1','9.2.0','0.8.0','8.0.5']
-          PY
-          git diff --exit-code -- Cargo.lock
-          git show HEAD^:src/sourmash/sig/__main__.py > old.py
-          cp src/sourmash/sig/__main__.py new.py
-          entry=$(python -c 'import sourmash.sig.__main__ as m; print(m.__file__)')
-          cmp new.py "$entry"
-          echo "ENTRY=$entry" >> "$GITHUB_ENV"
-          git show HEAD^:src/sourmash/minhash.py > old_mh.py
-          cp src/sourmash/minhash.py new_mh.py
-          mhpath=$(python -B -c 'import sourmash.minhash as m; print(m.__file__)')
-          cmp new_mh.py "$mhpath"
-          test "$(wc -c < old_mh.py)" != "$(wc -c < new_mh.py)"
-          echo "MHPATH=$mhpath" >> "$GITHUB_ENV"
-          python -B -c 'import sourmash.minhash as m; from pathlib import Path; Path(m.__cached__).unlink(missing_ok=True)'
-          export PYTHONDONTWRITEBYTECODE=1
-          echo "PYTHONDONTWRITEBYTECODE=1" >> "$GITHUB_ENV"
-          for rev in old new; do
-            cp "$rev.py" "$entry"
-            cp "${rev}_mh.py" "$mhpath"
-            python -B - "$rev" <<'PY'
-          import sys, inspect
-          import sourmash as sm
-          import sourmash.sig.__main__ as cli
-          import sourmash.minhash as mhmod
-          variant=sys.argv[1]
-          assert ('_hash_abundance_pairs(' in inspect.getsource(cli.filter)) == (variant=='new')
-          assert hasattr(sm.MinHash,'_hash_abundance_pairs') == (variant=='new')
-          for n in (0,1,2,3,17,257,65536):
-              counts={((2**64-1)-i*21001): i%89+1 for i in range(n)}
-              expected=dict(sorted(counts.items()))
-              for track in (False,True):
-                  mh=sm.MinHash(n=0,ksize=31,scaled=1,track_abundance=track)
-                  if track:
-                      mh.set_abundances(expected)
-                  else:
-                      mh.add_many(list(expected))
-                  saved=mh.hashes
-                  observed=list(saved.items())
-                  assert observed==[(k,a if track else 1) for k,a in expected.items()]
-                  if track and variant=='new':
-                      assert list(mh._hash_abundance_pairs())==observed
-                      assert list(mh.to_frozen()._hash_abundance_pairs())==observed
-                  mh.add_hash(5)
-                  assert list(saved.items())==observed
-          print('API verified',variant,cli.__file__,mhmod.__file__, '14 cases including empty and uint64 keys')
-          PY
-          done
-          cmp new.py "$entry"
-          cmp new_mh.py "$mhpath"
-          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
-          python --version
-          grep -m1 'model name' /proc/cpuinfo
+          diff -u new.py selected.py || test "$?" = 1
       - name: Build one abundance sketch per FASTA record without changing contig boundaries
         run: |
           python -u - <<'PY'
@@ -416,266 +197,32 @@ jobs:
               assert len(rows)>1
               Path(f'pick{scale}').write_text(max(rows)[3])
           PY
-
-      - name: Compare warning order on mixed inputs and first-write failures
-        run: |
-          python -u - <<'PY'
-          import gzip, os, sys, subprocess, zipfile, re
-          from pathlib import Path
-          import sourmash as sm
-          from sourmash.signature import load_signatures_from_json
-          from sourmash.sourmash_args import load_file_as_signatures, SaveSignaturesToLocation
-          from itertools import islice
-          entry=Path(os.environ['ENTRY'])
-          baseline=Path('old.py').read_text()
-          a=baseline.index('def filter(args):')
-          b=baseline.index('def flatten(args):',a)
-          previous=baseline[:a]+'def filter(args):\n    """\n    filter hashes by abundance in all of the signatures\n    """\n    set_quiet(args.quiet)\n    moltype = sourmash_args.calculate_moltype(args)\n\n    progress = sourmash_args.SignatureLoadingProgress()\n\n    save_sigs = sourmash_args.SaveSignaturesToLocation(args.output)\n    save_sigs.open()\n\n    for filename in args.signatures:\n        filtered = []\n        ignored = []\n        for ss in sourmash_args.load_file_as_signatures(\n            filename, ksize=args.ksize, select_moltype=moltype, progress=progress\n        ):\n            if args.md5 is not None and args.md5 not in ss.md5sum():\n                continue\n            if args.name is not None and args.name not in str(ss):\n                continue\n\n            mh = ss.minhash\n            if not mh.track_abundance:\n                ignored.append(str(ss))\n                continue\n\n            filtered_mh = mh.copy_and_clear()\n            filtered_mh.set_abundances(\n                {\n                    k: v\n                    for k, v in mh.hashes.items()\n                    if v >= args.min_abundance\n                    and (args.max_abundance is None or v <= args.max_abundance)\n                }\n            )\n\n            ss = ss.to_mutable()\n            ss.minhash = filtered_mh\n\n            filtered.append(ss)\n\n        # Report skipped signatures and write results only after the entire\n        # input has loaded successfully.\n        for name in ignored:\n            notify(f"ignoring signature {name} - track_abundance not set.")\n        save_sigs.add_many(filtered)\n\n    save_sigs.close()\n\n    notify(f"loaded {len(progress)} total that matched ksize & molecule type")\n    notify(f"extracted {len(save_sigs)} signatures from {len(args.signatures)} file(s)")\n\n\n'+baseline[b:]
-          sources={'upstream':baseline,'prior':previous,'ordered':Path('new.py').read_text()}
-          first=list(islice(load_file_as_signatures('in1.zip'),6))
-          assert len(first)==6
-          with SaveSignaturesToLocation('mixed.zip') as out:
-              for i,ss in enumerate(first):
-                  mh=ss.minhash if i%2 else ss.minhash.flatten()
-                  title=('keep' if i%2 else 'skip')+str(i)
-                  out.add(sm.SourmashSignature(mh,name=title,filename='example.fa'))
-          loaded=list(load_file_as_signatures('mixed.zip'))
-          assert [(s.name,s.minhash.track_abundance)for s in loaded]==[('skip0',False),('keep1',True),('skip2',False),('keep3',True),('skip4',False),('keep5',True)]
-          cli=[sys.executable,'-B','-m','sourmash','sig','filter','mixed.zip','-m','2','-M','5']
-          for mode in ['writable','readonly','stdout','skipped','no-match','quiet']:
-              results={}
-              for label,text in sources.items():
-                  entry.write_text(text)
-                  Path(os.environ["MHPATH"]).write_bytes(Path(('new' if label=='ordered' else 'old')+"_mh.py").read_bytes())
-                  dest=Path(f'case-{mode}-{label}')
-                  flags=[]
-                  if mode in ('writable','readonly'):
-                      dest.mkdir(mode=0o555 if mode=='readonly' else 0o755)
-                      assert os.access(dest,os.W_OK)==(mode=='writable')
-                      flags=['-o',str(dest)+'/']
-                  elif mode=='skipped':flags=['--name=skip']
-                  elif mode=='no-match':flags=['--name=none-matched']
-                  elif mode=='quiet':flags=['-q']
-                  p=subprocess.run(cli+flags,capture_output=True)
-                  stderr=p.stderr.split(b'Traceback (most recent call last):')[0]
-                  skipped=re.findall(rb'ignoring signature (skip[024]) - track_abundance not set',stderr)
-                  content={f.name:gzip.decompress(f.read_bytes())for f in dest.glob('*.sig.gz')}
-                  if mode=='readonly':
-                      assert p.returncode!=0 and b'PermissionError:'in p.stderr and not content,p.stderr[-350:]
-                      dest.chmod(0o755)
-                  else:
-                      assert p.returncode==0,p.stderr[-500:]
-                      if mode=='writable':assert len(content)==3
-                      if mode in ('stdout','quiet','writable'):
-                          if mode=='writable':
-                              actual=[s for f in dest.glob('*.sig.gz')for s in load_file_as_signatures(str(f))]
-                          else:
-                              actual=list(load_signatures_from_json(p.stdout))
-                              assert [s.name for s in actual]==['keep1','keep3','keep5']
-                          assert sorted(s.name for s in actual)==['keep1','keep3','keep5']
-                          for item in actual:
-                              source=loaded[int(item.name[-1])]
-                              expect={k:v for k,v in source.minhash.hashes.items()if 2<=v<=5}
-                              assert item.filename==source.filename and dict(item.minhash.hashes)==expect
-                  results[label]=(p.returncode,p.stdout,stderr,content,skipped)
-                  print('ORDER',mode,label,p.returncode,skipped,len(content),len(p.stdout))
-              assert results['upstream']==results['ordered'],mode
-              if mode=='readonly':
-                  assert results['upstream'][-1]==[b'skip0']
-                  assert results['prior'][-1]==[b'skip0',b'skip2',b'skip4']
-              else:
-                  assert results['upstream']==results['prior']
-                  assert results['ordered'][-1]==([]if mode in ('quiet','no-match')else [b'skip0',b'skip2',b'skip4'])
-          entry.write_text(sources['ordered'])
-          Path(os.environ["MHPATH"]).write_bytes(Path('new'+"_mh.py").read_bytes())
-          print('MATCH six mixed input cases; previous candidate alone issued two later messages after a failed first write')
-          PY
-      - name: Compare real contigs, a missing final member and two-file outputs
+      - name: Compare independent CLI processes and complete output
         run: |
           python -u - <<'PY'
           from pathlib import Path
-          from sourmash.sourmash_args import load_file_as_signatures,load_one_signature
-          import csv,gzip,os,statistics,subprocess,sys,zipfile
-          entry=Path(os.environ['ENTRY'])
-          source={key:Path(key+'.py').read_bytes() for key in ('old','new')}
-          with zipfile.ZipFile('in1.zip') as z:
-              rows=list(csv.DictReader(z.read('SOURMASH-MANIFEST.csv').decode().splitlines()[1:]))
-              assert len(rows)==459
-              missing=rows[-1]['internal_location']
-              assert len({r['internal_location'] for r in rows})==459
-              with zipfile.ZipFile('partial.zip','w') as out:
-                  for m in z.infolist():
-                      if m.filename!=missing:
-                          out.writestr(m.filename,z.read(m))
-              with zipfile.ZipFile('partial.zip') as damaged:
-                  assert damaged.read('SOURMASH-MANIFEST.csv')==z.read('SOURMASH-MANIFEST.csv')
-                  assert missing not in damaged.namelist()
-              assert missing in z.namelist()
-              Path('first.sig.gz').write_bytes(z.read(rows[0]['internal_location']))
-          first=load_one_signature('first.sig.gz')
-          needle=first.md5sum()[9:21]
-          name=str(first)[1:-1]
-          assert name and not first.md5sum().startswith(needle)
-          seen=[(s.md5sum(),str(s)) for s in load_file_as_signatures('in1.zip')]
-          assert len(seen)==459 and seen[0]==(first.md5sum(),str(first))
-          assert [i for i,(m,n) in enumerate(seen) if needle in m]==[0]
-          matches=[i for i,(m,n) in enumerate(seen) if name in n]
-          assert len(matches)>1 and matches[0]==0
-          print('NAME',len(matches),'matches, includes final',458 in matches)
-          print('INPUT',len(seen),'members, MD5 match index 0 via internal substring, missing index 458',len(name),'name chars')
-          cli=[sys.executable,'-B','-m','sourmash','sig','filter']
-          def invoke(v,files,opts,target=None):
-              entry.write_bytes(source[v])
-              Path(os.environ["MHPATH"]).write_bytes(Path(v+"_mh.py").read_bytes())
-              cmd=['/usr/bin/time','-f','%M %e','-o','stats',*cli,*files,*opts]
-              if target:cmd.extend(['-o',str(target)+'/'])
-              p=subprocess.run(cmd,capture_output=True)
-              rss,t=map(float,Path('stats').read_text().splitlines()[-1].split())
-              return p,rss/1024,t
-          by_md5=['--md5',needle]
-          by_name=['--name='+name]
-          pairs={v:[] for v in source}
-          for k in range(-1,6):
-              outputs=[]
-              for v in (['old','new'] if k%2==0 else ['new','old']):
-                  r,m,s=invoke(v,['in1.zip'],by_md5)
-                  assert r.returncode==0 and r.stdout,r.stderr[-640:]
-                  assert b'loaded 459 total that matched' in r.stderr and b'extracted 1 signatures from 1 file(s)' in r.stderr
-                  outputs.append((r.stdout,r.stderr))
-                  if k>=0:pairs[v].append((m,s))
-              assert outputs[0]==outputs[1]
-              if k==-1:
-                  gold=outputs[0][0]
-                  Path('selected.sig').write_bytes(gold)
-                  result=load_one_signature('selected.sig')
-                  assert (result.name,result.filename,result.md5sum())==(first.name,first.filename,first.md5sum())
-                  assert dict(result.minhash.hashes)==dict(first.minhash.hashes)
-              assert outputs[0][0]==gold
-              print('PAIR',k,[(v,pairs[v][-1])for v in pairs if k>=0])
-          for v in pairs:print('RESULT',v,'median peak RSS MiB and elapsed s',list(map(statistics.median,zip(*pairs[v]))))
-          print('MATCH stdout and stderr including progress, 7 pairs with warmup, loaded 459 and kept 1, independently checked all',len(first.minhash),'keys and counts')
-          from collections import Counter
-          def sigkey(sig):return (sig.md5sum(),sig.name,sig.filename)
-          refs={sigkey(sig):sig for sig in load_file_as_signatures('in1.zip') if name in str(sig)}
-          firstkey=sigkey(first)
-          name_keys=[sigkey(sig) for sig in load_file_as_signatures('in1.zip') if name in str(sig)]
-          assert len(name_keys)==len(matches)
-          for label,opts in [('md5',by_md5),('name',by_name),('both',by_md5+by_name)]:
-              for initial,final in [(False,'partial.zip'),(True,'partial.zip'),(True,'in1.zip')]:
-                  files=(['first.sig.gz'] if initial else [])+[final]
-                  keys=[firstkey] if initial else []
-                  if final=='in1.zip':keys.extend(name_keys if label=='name' else [firstkey])
-                  expected=len(keys)
-                  observed=[]
-                  for v in ('old','new'):
-                      d=Path(f'out-{v}-{label}-{initial}-{final}-dir')
-                      r,m,s=invoke(v,files,opts,d)
-                      items={x.name:gzip.decompress(x.read_bytes())for x in d.iterdir()}
-                      print('OBS',label,files,v,r.returncode,len(items),r.stderr.splitlines()[-1][:140])
-                      assert not r.stdout and len(items)==expected
-                      actual=[]
-                      for x in d.iterdir():
-                          check=load_one_signature(str(x))
-                          actual.append(sigkey(check))
-                          assert dict(check.minhash.hashes)==dict(refs[sigkey(check)].minhash.hashes)
-                      assert Counter(actual)==Counter(keys)
-                      if final=='partial.zip':
-                          assert r.returncode==1 and b'FileNotFoundError:' in r.stderr,r.stderr[-700:]
-                          assert b'450 sigs total' in r.stderr
-                          observed.append((items,r.returncode,r.stderr.split(b'Traceback (most recent call last):')[0],r.stderr.splitlines()[-1]))
-                      else:
-                          assert r.returncode==0 and b'loaded 460 total that matched' in r.stderr
-                          assert f'extracted {expected} signatures from 2 file(s)'.encode() in r.stderr
-                          observed.append((items,r.returncode,r.stderr))
-                  assert observed[0]==observed[1]
-                  print('MATCH',label,files,expected,'files, names, decompressed bytes, abundance maps, status, progress and last diagnostic')
-          entry.write_bytes(source['new'])
-          Path(os.environ["MHPATH"]).write_bytes(Path('new'+"_mh.py").read_bytes())
-          print('PASS 6 late missing-member pairs and 3 complete pairs')
+          import os,shutil,sys,subprocess,statistics,zipfile,itertools
+          def run(version,scale,args):
+              shutil.copyfile(version+'.py',os.environ['ENTRY'])
+              Path(os.environ["MHPATH"]).write_bytes(Path(version+"_mh.py").read_bytes())
+              out=Path(version+'.zip')
+              out.unlink(missing_ok=True)
+              c=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter',f'in{scale}.zip',*args,'-o',str(out)]
+              subprocess.run(c,check=True,stdout=subprocess.DEVNULL)
+              size,seconds=map(float,Path('stats').read_text().split())
+              return (size/1024,seconds)
+          for scale in (1,):
+              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
+                  samples={'old':[],'new':[],'selected':[]}
+                  for i,order in enumerate([tuple(samples),*itertools.permutations(samples)]):
+                      for v in order:
+                          vals=run(v,scale,['-q',*args])
+                          if i: samples[v].append(vals)
+                      for path in ('new.zip','selected.zip'):
+                          with zipfile.ZipFile('old.zip') as a,zipfile.ZipFile(path) as b:
+                              assert a.namelist()==b.namelist() and len(a.namelist())>=2
+                              for x,y in zip(a.infolist(),b.infolist()):
+                                  assert a.read(x)==b.read(y),x.filename
+                              n=len(a.namelist())-1
+                  print('RESULT',scale,label,args,'members',n,'MiB,sec',samples,'medians',{k:list(map(statistics.median,zip(*rows))) for k,rows in samples.items()})
           PY
-
-      - name: Write the same set of signatures to JSON and gzip and verify each reader
-        run: |
-          python -B -u - <<'PY'
-          from pathlib import Path
-          from sourmash.sourmash_args import SaveSignaturesToLocation, load_file_as_signatures
-          from sourmash.save_load import load_file_as_index
-          import gzip
-          all_rows = list(load_file_as_signatures("in1.zip"))
-          assert len(all_rows) == 459
-          assert sum(len(sig.minhash) for sig in all_rows) == 2181743
-          with SaveSignaturesToLocation("in1.sig") as out:
-              for sig in all_rows:
-                  out.add(sig)
-          Path("in1.sig.gz").write_bytes(gzip.compress(Path("in1.sig").read_bytes(), compresslevel=1, mtime=0))
-          for path in ("in1.zip", "in1.sig", "in1.sig.gz"):
-              db = load_file_as_index(path)
-              count = 0
-              for orig, got in zip(all_rows, load_file_as_signatures(path), strict=True):
-                  assert (orig.name, orig.filename, orig.md5sum()) == (got.name, got.filename, got.md5sum())
-                  assert got.minhash.track_abundance
-                  assert dict(orig.minhash.hashes) == dict(got.minhash.hashes)
-                  count += 1
-              print("INPUT", path, Path(path).stat().st_size, type(db).__name__, count, "verified")
-          PY
-      - name: Measure CLI peak RSS on matched inputs with name and abundance selection
-        run: |
-          python -B -u - <<'PY'
-          from pathlib import Path
-          from statistics import median
-          from sourmash.sourmash_args import load_file_as_signatures
-          from sourmash.signature import load_signatures_from_json
-          import os, sys, subprocess
-          entry = Path(os.environ["ENTRY"])
-          binaries = {k: Path(k + ".py").read_bytes() for k in ("old", "new")}
-          assert binaries["new"] == entry.read_bytes() and binaries["old"] != binaries["new"]
-          inputs = ("in1.zip", "in1.sig", "in1.sig.gz")
-          records = list(load_file_as_signatures(inputs[0]))
-          fragment = str(records[0])[1:-1]
-          matching = [s for s in records if fragment in str(s)]
-          assert len(matching) == 9
-          cases = {"name": (["--name="+fragment],matching), "abundance": (["-m","2"],records)}
-          expected = {}
-          for key, (_, kept) in cases.items():
-              expected[key] = [(s.name, s.filename, {h:n for h,n in s.minhash.hashes.items() if key == "name" or n >= 2}) for s in kept]
-              print("EXPECT", key, len(kept), "keys",sum(len(x[2]) for x in expected[key]))
-          assert sum(len(row[2]) for row in expected["abundance"]) == 388
-          for key, (args, kept) in cases.items():
-              reference = None
-              samples = {p: {"old": [], "new": []} for p in inputs}
-              progress = {}
-              for i in range(-1,6):
-                  for path in inputs[i%3:]+inputs[:i%3]:
-                      for variant in (("old","new") if i%2 == 0 else ("new","old")):
-                          entry.write_bytes(binaries[variant])
-                          Path(os.environ["MHPATH"]).write_bytes(Path(variant+"_mh.py").read_bytes())
-                          cmd = ["/usr/bin/time","-f","%M %e","-o","profile",sys.executable,"-B","-m","sourmash","sig","filter",path,*args]
-                          proc = subprocess.run(cmd, capture_output=True, check=True)
-                          if reference is None:
-                              reference = proc.stdout
-                              rows = list(load_signatures_from_json(reference))
-                              assert len(rows)==len(kept)
-                              for (name, filename, counts), row in zip(expected[key],rows,strict=True):
-                                  assert (name, filename)==(row.name, row.filename)
-                                  assert row.minhash.track_abundance and dict(row.minhash.hashes)==counts
-                          assert proc.stdout == reference
-                          assert proc.stderr == progress.setdefault(path,proc.stderr)
-                          assert b"loaded 459 total that matched" in proc.stderr
-                          assert ("extracted %d signatures from 1 file(s)" % len(kept)).encode() in proc.stderr
-                          rss,t = map(float, Path("profile").read_text().split())
-                          if i>=0:
-                              samples[path][variant].append((rss/1024,t))
-              for path, data in samples.items():
-                  print("RAW",key,path,data)
-                  for j, metric in enumerate(("peak_MiB","seconds")):
-                      a,b = [[r[j] for r in data[k]] for k in ("old","new")]
-                      assert len(a)==len(b)==6
-                      x,y = median(a),median(b)
-                      print("RESULT",key,path,metric,x,y,"saved%",round((1-y/x)*100,2),"lower",sum(m<n for m,n in zip(b,a)),"of 6")
-              print("MATCH", key, len(kept), len(reference), "bytes, output across all formats, messages per input, 42 runs")
-          entry.write_bytes(binaries["new"])
-          Path(os.environ["MHPATH"]).write_bytes(Path('new'+"_mh.py").read_bytes())
-          PY
-          cmp new.py "$ENTRY"
-          cmp new_mh.py "$MHPATH"
-          git diff --exit-code HEAD -- src/sourmash/sig/__main__.py tests/test_cmd_signature.py
