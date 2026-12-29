@@ -1,7 +1,7 @@
-name: Recheck sig filter and TARA outputs on the merged overlap change
+name: Measure per-file buffering and signature copy costs in sig filter
 on:
   push:
-    branches: ['verify/filter-after-overlap-bc38334']
+    branches: ['verify/filter-copy-cost-959d2f1']
 permissions:
   contents: read
 jobs:
@@ -36,23 +36,6 @@ jobs:
           python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
           python --version
           grep -m1 'model name' /proc/cpuinfo
-      - name: Run the full suite for the clean candidate
-        run: |
-          set -euo pipefail
-          python -m pip install ruff
-          ruff check src/sourmash/sig/__main__.py
-          ruff format --check src/sourmash/sig/__main__.py tests/test_cmd_signature.py
-          cp old.py "$ENTRY"
-          trap 'cp new.py "$ENTRY"' EXIT
-          code=0
-          python -B -m pytest -q tests/test_cmd_signature.py::test_sig_filter_processes_before_writing > negative.log 2>&1 || code=$?
-          test "$code" = 1
-          grep -F "assert convert.called" negative.log
-          grep -F 'AssertionError' negative.log
-          cp new.py "$ENTRY"
-          python -m pytest -q --tb=short tests doc
-          cmp "$ENTRY" new.py
-          python -c 'from pathlib import Path;import sourmash.sig.__main__ as m;Path(m.__cached__).unlink(missing_ok=True)'
       - name: Build one abundance sketch per FASTA record without changing contig boundaries
         run: |
           python -u - <<'PY'
@@ -60,7 +43,7 @@ jobs:
           from sourmash.sourmash_args import SaveSignaturesToLocation
           from pathlib import Path
           data='tests/test-data/lca/TARA_ASE_MAG_00031.fa.gz'
-          for scale in (1,10):
+          for scale in (1,):
               rows=[]
               with screed.open(data) as records, SaveSignaturesToLocation(f'in{scale}.zip') as out:
                   for r in records:
@@ -73,57 +56,69 @@ jobs:
               assert len(rows)>1
               Path(f'pick{scale}').write_text(max(rows)[3])
           PY
-      - name: Compare independent CLI processes and complete output
+      - name: Check phase peaks and compare all six orders uninstrumented
         run: |
           python -u - <<'PY'
           from pathlib import Path
           import os,shutil,sys,subprocess,statistics,zipfile
-          def run(version,scale,args):
-              shutil.copyfile(version+'.py',os.environ['ENTRY'])
-              out=Path(version+'.zip')
+          target=Path(os.environ['ENTRY'])
+          old,new=[Path(v+'.py').read_text() for v in ['old','new']]
+          a="""            ss = ss.to_mutable()
+                      ss.minhash = filtered_mh
+          
+                      filtered.append(ss)"""
+          b="""            filtered.append(
+                          sourmash.SourmashSignature(
+                              filtered_mh, name=ss.name, filename=ss.filename
+                          )
+                      )"""
+          assert new.count(a)==1
+          direct=new.replace(a,b)
+          versions=dict(old=old,new=new,direct=direct)
+          def trace(code):
+              start=code.index('def filter(args):')
+              pre=code[:start]
+              body,post=code[start:].split('\ndef flatten(args):',1)
+              marker="""    import resource
+              def mark(stage):
+                  print('PHASE', stage, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, flush=True)
+              mark('open')
+          """
+              body=body.replace("    save_sigs.open()\n","    save_sigs.open()\n"+marker)
+              body=body.replace('        siglist = list(siglist)\n',"        siglist = list(siglist)\n        mark('loaded')\n")
+              body=body.replace('        save_sigs.add_many(filtered)',"        mark('before_write')\n        save_sigs.add_many(filtered)")
+              body=body.replace('    save_sigs.close()', "        mark('after_write')\n    save_sigs.close()\n    mark('closed')")
+              return pre+body+'\ndef flatten(args):'+post
+          def run(v,args,profile=False):
+              src=versions[v]
+              target.write_text(trace(src) if profile else src)
+              out=Path(v+'.zip')
               out.unlink(missing_ok=True)
-              c=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter',f'in{scale}.zip',*args,'-o',str(out)]
-              subprocess.run(c,check=True,stdout=subprocess.DEVNULL)
+              cmd=['/usr/bin/time','-f','%M %e','-o','stats',sys.executable,'-B','-m','sourmash','sig','filter','in1.zip','-q',*args,'-o',str(out)]
+              subprocess.run(cmd,check=True)
               size,seconds=map(float,Path('stats').read_text().split())
-              return (size/1024,seconds)
-          for scale in (1,10):
-              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
-                  samples={'old':[],'new':[]}
-                  for i,order in enumerate([("old","new"),("new","old"),("old","new"),("new","old"),("old","new")]):
-                      for v in order:
-                          vals=run(v,scale,['-q',*args])
-                          if i: samples[v].append(vals)
-                      for path in ('new.zip',):
-                          with zipfile.ZipFile('old.zip') as a,zipfile.ZipFile(path) as b:
-                              assert a.namelist()==b.namelist() and len(a.namelist())>=2
-                              for x,y in zip(a.infolist(),b.infolist()):
-                                  assert a.read(x)==b.read(y),x.filename
-                              n=len(a.namelist())-1
-                  print('RESULT',scale,label,args,'members',n,'MiB,sec',samples,'medians',{k:list(map(statistics.median,zip(*rows))) for k,rows in samples.items()})
-          PY
-      - name: Independently check the retained hash values and abundances
-        run: |
-          python -u - <<'PY'
-          import shutil,os
-          shutil.copyfile('new.py',os.environ['ENTRY'])
-          from sourmash.sourmash_args import load_file_as_signatures
-          import subprocess,sys
-          from itertools import zip_longest
-          from pathlib import Path
-          for scale in (1,10):
-              data=f'in{scale}.zip'
-              for label,args in [('repeat',['-m','2']),('single',['--md5',Path(f'pick{scale}').read_text()]),('all',[])]:
-                  dest=f'{scale}-{label}.zip'
-                  subprocess.run([sys.executable,'-B','-m','sourmash','sig','filter',data,*args,'-o',dest],check=True)
-                  src=(s for s in load_file_as_signatures(data) if label!='single' or s.md5sum()==args[-1])
-                  n=total=0
-                  for x,y in zip_longest(src,load_file_as_signatures(dest)):
-                      assert x is not None and y is not None and x.name==y.name and x.filename==y.filename
-                      assert y.minhash.track_abundance and y.minhash.scaled==scale and y.minhash.ksize==31
-                      expect={k:v for k,v in x.minhash.hashes.items() if label!='repeat' or v>=2}
-                      assert dict(y.minhash.hashes)==expect
-                      n+=1
-                      total+=len(expect)
-                  print('CHECKED',scale,label,n,total)
-                  assert n>0
+              return size/1024,seconds
+          def compare():
+              with zipfile.ZipFile('old.zip') as a:
+                  assert len(a.namelist())==460
+                  for f in ('new.zip','direct.zip'):
+                      with zipfile.ZipFile(f) as b:
+                          assert a.namelist()==b.namelist()
+                          for x,y in zip(a.infolist(),b.infolist()):
+                              assert a.read(x)==b.read(y),x.filename
+          for label,args in [('all',[]),('select',['-m','2'])]:
+              for v in versions:
+                  print('TRACE',label,v)
+                  run(v,args,True)
+              compare()
+              samples={v:[] for v in versions}
+              for order in ['ond','ndo','don','dno','nod','odn']:
+                  for key in order:
+                      v=dict(o='old',n='new',d='direct')[key]
+                      samples[v].append(run(v,args))
+                  compare()
+              for v,rows in samples.items():
+                  print('RESULT',label,v,list(map(statistics.median,zip(*rows))),rows)
+              print('MATCH',label,'7 sets of 3, member order and all uncompressed bytes')
+          target.write_text(new)
           PY
